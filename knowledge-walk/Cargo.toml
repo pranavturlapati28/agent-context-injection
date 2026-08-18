@@ -1,0 +1,17 @@
+[package]
+name = "knowledge-walk"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4.45"
+knowledge-agent = { path = "../knowledge-agent" }
+knowledge-core = { path = "../knowledge-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# Only tests need a runtime to drive Judge's async fns — the lib itself
+# never constructs one; whatever embeds it (knowledge-cli) supplies it.
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

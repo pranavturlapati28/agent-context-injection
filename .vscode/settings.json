@@ -1,0 +1,7 @@
+{
+    "rust-analyzer.linkedProjects": [
+        "context/Cargo.toml",
+        "knowledge-core/Cargo.toml",
+        "knowledge-cli/Cargo.toml"
+    ]
+}

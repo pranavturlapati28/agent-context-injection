@@ -1,0 +1,320 @@
+use knowledge_agent::LlmClient;
+use knowledge_core::notebook::{Budget, Candidate, DoneReason, Entry, Question};
+use knowledge_core::{Origin, ProviderConfig};
+use serde::Deserialize;
+
+use crate::judge::{
+    AnchorDecision, AnchorPick, DescendTrigger, DoneDecision, ExamineDecision, ExaminedFinding,
+    ExtractDecision, FrontierCandidate, Judge, JudgeError, MissingEdgeNote, ScoreDecision,
+};
+
+pub struct HttpJudge {
+    client: LlmClient,
+}
+
+impl HttpJudge {
+    pub fn new(cfg: &ProviderConfig) -> Result<Self, JudgeError> {
+        Ok(Self { client: LlmClient::new(cfg)? })
+    }
+}
+
+const PLAN_SYSTEM: &str = "You break a research task into the specific, checkable questions \
+    a graph walk should try to answer. Return JSON only: {\"questions\": [\"...\", \"...\"]}. \
+    2 to 4 questions. THE TASK IS THE ONLY SOURCE OF SUBJECT MATTER. Every question must be one \
+    the task itself demands an answer to — if you can't point at the words in the task that make \
+    a question necessary, don't ask it. You are also shown a sample of the store the walk will \
+    run against; it is there ONLY to show you what kind of material this store holds and what \
+    vocabulary it uses, so your questions are phrased in terms it could actually answer. The \
+    sample's subjects are NOT your subjects: never write a question about a topic because you \
+    saw it in the sample. Every question must also be answerable by DIFFERENT evidence than the \
+    others — if two would be satisfied by the same cue or the same finding, they are one \
+    question; merge them and return fewer. Four questions where two overlap is worse than three \
+    that don't.";
+
+const ANCHOR_SYSTEM: &str = "You pick starting points for a graph walk from a listing of \
+    available cues. Return JSON only: {\"anchors\": [{\"cue\": \"n001\", \"question_idx\": 0, \
+    \"confidence\": 0.0}], \"considered\": <how many cues were in the listing>, \"why\": \
+    \"...\"}. Every anchor MUST name the specific question it is expected to help answer — if \
+    you can't say which numbered question a cue serves, it is not an anchor, leave it out. \
+    confidence is 0.0-1.0: how sure you are that this cue actually bears on that question, not \
+    how interesting it looks. Be strict — a wrong anchor is read in full before anything is \
+    learned, so it costs more than a missed one. Two well-justified anchors beat five hopeful \
+    ones, and returning a single anchor is a fine answer.";
+
+const EXTRACT_SYSTEM: &str = "You're reading one cue's full context during a graph walk. You \
+    are shown PROPOSITIONS (paraphrased findings) and a SOURCES listing with metadata only — \
+    you are NOT shown any source's actual text, so never claim to quote one. Decide what's \
+    worth keeping as a finding, whether any source's exact wording seems worth reading for \
+    real, and whether two cues seem related with no edge between them. Return JSON only: \
+    {\"entries\": [{\"question_idx\": 0, \"text\": \"...\", \"ctx\": 0, \"src\": 0, \"stale\": \
+    false}], \"descend\": [{\"ctx\": 0, \"src\": 0, \"why\": \"...\"}], \"missing_edges\": \
+    [{\"a\": \"n001\", \"b\": \"n002\", \"why\": \"...\"}]}. entries.ctx/src cite which \
+    proposition (in the PROPOSITIONS listing) backs that finding — every entry here is a \
+    paraphrase, never a verbatim claim. descend.ctx/src address the SOURCES listing instead, \
+    flagging a source worth reading in full; if that's enabled for this walk you'll get a \
+    follow-up call shown the real text, so don't try to guess its content here. Any of the \
+    three lists may be empty. The view you're given lists what's already been found under each \
+    question — do NOT return an entry whose substance already appears there for that same \
+    question, however differently you'd word it. Restating a known finding costs budget and \
+    adds nothing; prefer entries that fill a question showing 'nothing yet'.";
+
+const EXAMINE_SYSTEM: &str = "You're looking at one source's actual verbatim text, because a \
+    walk flagged it as worth reading closely rather than trusting the paraphrase alone. \
+    Decide what it genuinely supports. Return JSON only: {\"findings\": [{\"question_idx\": 0, \
+    \"text\": \"...\", \"stale\": false}]}. text should reflect what the source actually says — \
+    quote it or paraphrase it closely, don't embellish beyond what's written. findings may be \
+    empty if, on reading it, there's nothing here worth keeping beyond what was already known.";
+
+const SCORE_SYSTEM: &str = "You're scoring which candidate cues are worth opening next in a \
+    graph walk, given what's already been found. Down-score anything the found-so-far list \
+    already covers — re-collecting the same fact from a different angle wastes budget. Return \
+    JSON only: {\"scores\": [{\"cue\": \"n002\", \"score\": 0.0}], \"taken\": [\"n002\"]}. \
+    score is 0.0-1.0; taken is the subset worth opening next, within the stated beam width.";
+
+const DONE_SYSTEM: &str = "You decide whether a graph walk should stop. Return JSON only: \
+    {\"done\": true|false, \"reason\": \"Answered\" | \"NoGain\"}. reason is only meaningful \
+    when done is true. Answered = every question has enough evidence. NoGain = continuing is \
+    unlikely to add anything. Never stop because you think the budget is spent — you have no \
+    visibility into that; the walk tracks its own budget independently and will stop itself.";
+
+impl Judge for HttpJudge {
+    async fn plan(&self, task: &str, store_sample: &str) -> Result<Vec<Question>, JudgeError> {
+        #[derive(Deserialize)]
+        struct Wire {
+            questions: Vec<String>,
+        }
+        // The framing is repeated here, next to the sample itself, rather
+        // than left to the system prompt alone: a block of real claims sitting
+        // under a task reads as material to draw on unless something adjacent
+        // says otherwise, and the planner will write questions about it.
+        let user = format!(
+            "TASK: {task}\n\n---\n\nThe block below is a SAMPLE OF THE STORE, shown only so \
+             you know what kind of material it holds and what words it uses. It is reference for \
+             PHRASING, not a source of subject matter — do not write a question about anything in \
+             it unless the TASK above demands that question.\n\n{store_sample}"
+        );
+        let wire: Wire = self.client.complete_json(PLAN_SYSTEM, &user).await?;
+        Ok(wire.questions.into_iter().map(|text| Question { text, answered: false }).collect())
+    }
+
+    async fn select_anchors(
+        &self,
+        task: &str,
+        questions: &[Question],
+        cue_index: &str,
+        budget: &Budget,
+    ) -> Result<AnchorDecision, JudgeError> {
+        #[derive(Deserialize)]
+        struct AnchorWire {
+            cue: String,
+            /// Optional at the wire level so a judge that ignores the
+            /// instruction produces a droppable pick rather than failing the
+            /// whole parse — "named no question" is a verdict walk() knows
+            /// what to do with, an error mid-walk isn't.
+            #[serde(default)]
+            question_idx: Option<usize>,
+            /// Defaults to full confidence: an omitted score is a missing
+            /// signal, not a weak one, and treating it as weak would drop
+            /// every anchor from a judge that simply didn't emit the field.
+            /// The floor is there to honour doubt the judge expressed, not
+            /// to punish silence — `question_idx` is the real filter.
+            #[serde(default = "full_confidence")]
+            confidence: f32,
+        }
+        fn full_confidence() -> f32 {
+            1.0
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            anchors: Vec<AnchorWire>,
+            considered: usize,
+            why: String,
+        }
+        let qs: Vec<String> =
+            questions.iter().enumerate().map(|(i, q)| format!("  Q{i}. {}", q.text)).collect();
+        let user = format!(
+            "TASK: {task}\n\nQUESTIONS:\n{}\n\nBEAM WIDTH: {}\n\n{cue_index}",
+            qs.join("\n"),
+            budget.beam_width
+        );
+        let wire: Wire = self.client.complete_json(ANCHOR_SYSTEM, &user).await?;
+        let picks = wire
+            .anchors
+            .into_iter()
+            .map(|a| AnchorPick {
+                cue: a.cue,
+                question_idx: a.question_idx,
+                confidence: a.confidence,
+            })
+            .collect();
+        Ok(AnchorDecision { picks, considered: wire.considered, why: wire.why })
+    }
+
+    async fn extract(&self, view: &str, cue_md: &str) -> Result<ExtractDecision, JudgeError> {
+        #[derive(Deserialize)]
+        struct EntryWire {
+            question_idx: usize,
+            text: String,
+            ctx: usize,
+            src: usize,
+            #[serde(default)]
+            stale: bool,
+        }
+        #[derive(Deserialize)]
+        struct DescendWire {
+            ctx: usize,
+            src: usize,
+            why: String,
+        }
+        #[derive(Deserialize)]
+        struct MissingEdgeWire {
+            a: String,
+            b: String,
+            why: String,
+        }
+        #[derive(Deserialize, Default)]
+        struct Wire {
+            #[serde(default)]
+            entries: Vec<EntryWire>,
+            #[serde(default)]
+            descend: Vec<DescendWire>,
+            #[serde(default)]
+            missing_edges: Vec<MissingEdgeWire>,
+        }
+
+        let user = format!("{view}\n\n---\n\nCUE TO EXAMINE:\n{cue_md}");
+        let wire: Wire = self.client.complete_json(EXTRACT_SYSTEM, &user).await?;
+
+        // Always Proposition — extract is never shown real source text, so
+        // it has no basis to ever produce a GroundTruth-origin entry. That
+        // only ever comes from examine_source, which walk() constructs
+        // itself (see there) rather than trusting the model to self-report it.
+        let entries = wire
+            .entries
+            .into_iter()
+            .map(|e| Entry {
+                question_idx: e.question_idx,
+                // Stamped with the real cue id by walk() — not trusted from the model.
+                cue_id: String::new(),
+                text: e.text,
+                from: Origin::Proposition { ctx: e.ctx, src: e.src },
+                stale: e.stale,
+            })
+            .collect();
+        let descend = wire
+            .descend
+            .into_iter()
+            .map(|d| DescendTrigger { ctx: d.ctx, src: d.src, why: d.why })
+            .collect();
+        let missing_edges = wire
+            .missing_edges
+            .into_iter()
+            .map(|m| MissingEdgeNote { a: m.a, b: m.b, why: m.why })
+            .collect();
+
+        Ok(ExtractDecision { entries, descend, missing_edges })
+    }
+
+    async fn score_frontier(
+        &self,
+        view: &str,
+        candidates: &[FrontierCandidate],
+        budget: &Budget,
+    ) -> Result<ScoreDecision, JudgeError> {
+        #[derive(Deserialize)]
+        struct ScoreEntryWire {
+            cue: String,
+            score: f32,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            scores: Vec<ScoreEntryWire>,
+            taken: Vec<String>,
+        }
+
+        let listing: Vec<String> = candidates
+            .iter()
+            .map(|c| format!("  {} --{}--> {}", c.from, c.via.label(), c.cue))
+            .collect();
+        let user = format!(
+            "{view}\n\n---\n\nBEAM WIDTH: {}\n\nCANDIDATES:\n{}",
+            budget.beam_width,
+            listing.join("\n")
+        );
+        let wire: Wire = self.client.complete_json(SCORE_SYSTEM, &user).await?;
+
+        // from/via come from what we offered, not from the model — a
+        // hallucinated cue id that wasn't a real candidate is dropped. This
+        // does NOT enforce beam width or validate `taken` — that's walk()'s
+        // job, uniformly for every Judge impl, not just this one.
+        let candidates: Vec<Candidate> = wire
+            .scores
+            .into_iter()
+            .filter_map(|s| {
+                candidates.iter().find(|c| c.cue == s.cue).map(|c| Candidate {
+                    cue: c.cue.clone(),
+                    from: c.from.clone(),
+                    via: c.via,
+                    score: s.score,
+                })
+            })
+            .collect();
+
+        Ok(ScoreDecision { candidates, taken: wire.taken })
+    }
+
+    async fn check_done(&self, view: &str) -> Result<DoneDecision, JudgeError> {
+        #[derive(Deserialize)]
+        struct Wire {
+            done: bool,
+            #[serde(default)]
+            reason: Option<String>,
+        }
+        let wire: Wire = self.client.complete_json(DONE_SYSTEM, view).await?;
+        // Budget is never a model-supplied reason — the walk's own budget
+        // tracking is the only source of truth for that, so there's
+        // nothing to parse "budget" into here. `reason` is only meaningful
+        // when `done`, and defaults to Answered rather than staying None.
+        let reason = wire.done.then(|| match wire.reason.as_deref() {
+            Some(r) if r.eq_ignore_ascii_case("nogain") || r.eq_ignore_ascii_case("no_gain") => {
+                DoneReason::NoGain
+            }
+            _ => DoneReason::Answered,
+        });
+        Ok(DoneDecision { done: wire.done, reason })
+    }
+
+    async fn examine_source(
+        &self,
+        view: &str,
+        cue_md: &str,
+        source_text: &str,
+        descend_why: &str,
+    ) -> Result<ExamineDecision, JudgeError> {
+        #[derive(Deserialize)]
+        struct FindingWire {
+            question_idx: usize,
+            text: String,
+            #[serde(default)]
+            stale: bool,
+        }
+        #[derive(Deserialize, Default)]
+        struct Wire {
+            #[serde(default)]
+            findings: Vec<FindingWire>,
+        }
+
+        let user = format!(
+            "{view}\n\n---\n\nCUE:\n{cue_md}\n\n---\n\nWHY THIS SOURCE WAS FLAGGED: {descend_why}\n\n\
+             SOURCE TEXT (verbatim):\n{source_text}"
+        );
+        let wire: Wire = self.client.complete_json(EXAMINE_SYSTEM, &user).await?;
+
+        let findings = wire
+            .findings
+            .into_iter()
+            .map(|f| ExaminedFinding { question_idx: f.question_idx, text: f.text, stale: f.stale })
+            .collect();
+        Ok(ExamineDecision { findings })
+    }
+}

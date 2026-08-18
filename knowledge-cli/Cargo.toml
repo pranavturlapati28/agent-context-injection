@@ -1,0 +1,21 @@
+[package]
+name = "knowledge-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "knowledge"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4.45"
+clap = { version = "4.6.6", features = ["derive"] }
+console = "0.15"
+indicatif = "0.17"
+knowledge-agent = { path = "../knowledge-agent" }
+knowledge-core = { path = "../knowledge-core" }
+knowledge-walk = { path = "../knowledge-walk" }
+sha2 = "0.11.0"
+termimad = "0.35.1"
+terminal_size = "0.4.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

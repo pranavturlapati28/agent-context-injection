@@ -534,6 +534,53 @@ fn skip_stage_label(s: SkipStage) -> &'static str {
 /// hand-padded `label:   value` lines whose widths had drifted out of
 /// agreement (`descended:` was a column wider than every other label), and
 /// it lets long rows wrap inside their cell instead of running off the edge.
+/// Every scoring round, one candidate per line, with the judge's own
+/// reason for the score.
+///
+/// Separate from the trace table because that table gives each kind of
+/// event a single cell, and a reason per candidate per round does not fit
+/// on one line — which is exactly the shape that makes a losing score
+/// unexplainable after the fact. Returns nothing when no round was scored,
+/// so a walk that ended before scoring doesn't grow an empty heading.
+fn render_scoring(trace: &[TracedEvent]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+
+    for te in trace {
+        let TraceEvent::Scored { round, candidates, taken } = &te.event else { continue };
+        if candidates.is_empty() {
+            continue;
+        }
+        out.push(format!("### Round {round}"));
+        out.push(String::new());
+        for c in candidates {
+            let followed = taken.contains(&c.cue);
+            // The candidate is written the way the scorer was shown it —
+            // `from --edge--> cue` — so a reason can be read against the
+            // listing that produced it without translating between shapes.
+            let mut line = format!(
+                "* {} `{}` —*{}*→ `{}` **{:.2}**",
+                if followed { "✓" } else { "·" },
+                c.from,
+                c.via.label(),
+                c.cue,
+                c.score,
+            );
+            if !c.why.is_empty() {
+                line.push_str(&format!(" — {}", one_line(&c.why)));
+            }
+            out.push(line);
+        }
+        out.push(String::new());
+    }
+
+    if out.is_empty() {
+        return out;
+    }
+    let mut headed = vec!["## Scoring".to_string(), String::new()];
+    headed.extend(out);
+    headed
+}
+
 fn render_trace(trace: &[TracedEvent]) -> Vec<String> {
     let mut rows: Vec<(&str, String)> = Vec::new();
 
@@ -554,22 +601,18 @@ fn render_trace(trace: &[TracedEvent]) -> Vec<String> {
         .iter()
         .filter_map(|te| match &te.event {
             TraceEvent::Scored { round, candidates, taken } => {
+                // Scores only. Every round's candidates share one table
+                // cell here, so the reasons would arrive as a single
+                // unreadable line — they get their own section instead
+                // (`render_scoring`), one candidate per line.
                 let cands = candidates
                     .iter()
                     .map(|c| {
                         let mark = if taken.contains(&c.cue) { "✓" } else { "" };
-                        // The reason is the whole point of recording it, so
-                        // it goes in the row rather than only in the JSON —
-                        // a score without one says a candidate lost but not
-                        // what it lost on.
-                        if c.why.is_empty() {
-                            format!("{}({:.2}){mark}", c.cue, c.score)
-                        } else {
-                            format!("{}({:.2}){mark} — {}", c.cue, c.score, one_line(&c.why))
-                        }
+                        format!("{}({:.2}){mark}", c.cue, c.score)
                     })
                     .collect::<Vec<_>>()
-                    .join("; ");
+                    .join(" ");
                 Some(format!("r{round} {cands}"))
             }
             _ => None,
@@ -696,6 +739,12 @@ pub fn notebook(nb: &Notebook, contexts: &HashMap<String, Vec<Context>>) -> Stri
     out.push("## Trace".to_string());
     out.push(String::new());
     out.extend(render_trace(&nb.trace));
+
+    let scoring = render_scoring(&nb.trace);
+    if !scoring.is_empty() {
+        out.push(String::new());
+        out.extend(scoring);
+    }
 
     finish(out)
 }
@@ -922,6 +971,81 @@ mod tests {
         let out = neighbors("n001", None, &[n], Layout::List);
         assert!(!out.contains('|'), "{out}");
         assert!(out.contains("* *superseded_by* `n019`"), "{out}");
+    }
+
+    #[test]
+    fn scoring_section_gives_every_candidate_its_own_line_with_the_reason() {
+        use crate::notebook::{Budget, Candidate, Env, Question};
+
+        let mut nb = Notebook::new(
+            "why did the redirect break things".to_string(),
+            vec![Question { text: "what changed?".to_string(), answered: false }],
+            Env {
+                model: "test".to_string(),
+                prompt_version: "v5-reachability".to_string(),
+                store_cue_count: 3,
+                store_index_hash: "h".to_string(),
+            },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2 },
+        );
+        nb.record(TraceEvent::Scored {
+            round: 1,
+            candidates: vec![
+                Candidate {
+                    cue: "n019".to_string(),
+                    from: "n018".to_string(),
+                    via: EdgeType::Related,
+                    score: 0.9,
+                    why: "open issue, nothing in the notebook addresses it".to_string(),
+                },
+                Candidate {
+                    cue: "n017".to_string(),
+                    from: "n018".to_string(),
+                    via: EdgeType::EvidenceFor,
+                    score: 0.2,
+                    why: "restates the lesson already filed under Q0".to_string(),
+                },
+            ],
+            taken: vec!["n019".to_string()],
+        });
+
+        let out = notebook(&nb, &HashMap::new());
+        assert!(out.contains("## Scoring"), "{out}");
+
+        // One line each, so a reason is readable — the trace table puts
+        // every round in a single cell and cannot carry these.
+        // Backticked, so this finds the Scoring line and not the trace
+        // row above it — which legitimately names n019 too.
+        let taken = out.lines().find(|l| l.contains("`n019`")).expect("the taken candidate");
+        assert!(taken.starts_with("* ✓"), "{taken}");
+        assert!(taken.contains("open issue, nothing in the notebook addresses it"), "{taken}");
+
+        let lost = out.lines().find(|l| l.contains("`n017`")).expect("the rejected candidate");
+        assert!(lost.starts_with("* ·"), "a candidate that lost is marked differently: {lost}");
+        assert!(lost.contains("restates the lesson already filed under Q0"), "{lost}");
+        assert!(lost.contains("0.20"), "{lost}");
+
+        // The trace table keeps the compact form; the reasons live here.
+        let row = out.lines().find(|l| l.contains("**scored**")).expect("trace row");
+        assert!(!row.contains("restates the lesson"), "the table cell stays short: {row}");
+    }
+
+    #[test]
+    fn a_walk_that_never_scored_grows_no_scoring_section() {
+        use crate::notebook::{Budget, Env};
+
+        let nb = Notebook::new(
+            "task".to_string(),
+            vec![],
+            Env {
+                model: "t".to_string(),
+                prompt_version: "v".to_string(),
+                store_cue_count: 0,
+                store_index_hash: "h".to_string(),
+            },
+            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0 },
+        );
+        assert!(!notebook(&nb, &HashMap::new()).contains("## Scoring"));
     }
 
     #[test]

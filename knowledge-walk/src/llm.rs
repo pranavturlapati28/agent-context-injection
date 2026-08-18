@@ -28,6 +28,38 @@ const WHY_IN_TRACE: usize = 200;
 
 /// Kind/status as the scorer sees them — the same words `render::cue_index`
 /// shows a person, so a trace and the listing that produced it read alike.
+/// The candidate block the scorer ranks.
+///
+/// The candidate's own id comes first and is labelled. The previous shape,
+/// `from --edge--> cue`, opened with the cue the candidate was *reached
+/// from* — and a judge asked to return ids read the first one on the line,
+/// so `taken` came back naming cues that had already been opened and every
+/// score was discarded as not-offered. walk() catches that, but catching it
+/// costs the whole round.
+///
+/// Two lines per candidate rather than one: the claim is the longest field
+/// and the only free text, and inlining it pushed the id and the counts far
+/// enough apart to be read as separate items.
+fn candidate_listing(candidates: &[FrontierCandidate]) -> String {
+    candidates
+        .iter()
+        .map(|c| {
+            format!(
+                "  candidate {} [{}/{}] · reached from {} via {} · {} unvisited neighbor{}\n      claim: {}",
+                c.cue,
+                kind_label(c.kind),
+                status_label(c.status),
+                c.from,
+                c.via.label(),
+                c.unvisited,
+                if c.unvisited == 1 { "" } else { "s" },
+                crate::view::one_line_within(&c.claim, CLAIM_IN_LISTING),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn kind_label(k: knowledge_core::cue::Kind) -> &'static str {
     use knowledge_core::cue::Kind;
     match k {
@@ -61,7 +93,13 @@ const PLAN_SYSTEM: &str = "You break a research task into the specific, checkabl
     saw it in the sample. Every question must also be answerable by DIFFERENT evidence than the \
     others — if two would be satisfied by the same cue or the same finding, they are one \
     question; merge them and return fewer. Four questions where two overlap is worse than three \
-    that don't.";
+    that don't.\n\n\
+    Exactly one of your questions must ask what the CURRENT STATE is: what was done about this, \
+    what remains unresolved, and what constraints it left behind. A set that only asks how \
+    something was measured or why it happened stops at the diagnosis and never reaches the \
+    outcome — it will return an explanation of a problem that was fixed a year ago with no \
+    indication that it was. The other questions may investigate; one must land on where things \
+    stand now.";
 
 const ANCHOR_SYSTEM: &str = "You pick starting points for a graph walk from a listing of \
     available cues. Return JSON only: {\"anchors\": [{\"cue\": \"n001\", \"question_idx\": 0, \
@@ -104,8 +142,11 @@ const SCORE_SYSTEM: &str = "You're scoring which candidate cues are worth openin
     short sentence saying what that score turned on — required for every score, including the \
     ones you take. Name the actual reason: redundant with a specific finding, off-task, a dead \
     end, a route to something missing. \"seems relevant\" says nothing.\n\n\
-    Each candidate is shown as `from --edge--> candidate [kind/status]: claim (N unvisited \
-    neighbors)`. The claim is what that cue says. kind and status are what sort of thing it is \
+    Each candidate is listed as `candidate <id> [kind/status] · reached from <other id> via \
+    <edge> · N unvisited neighbors`, with its claim on the following line. The id you score is \
+    the one directly after the word `candidate` — every entry in scores[].cue and in taken[] \
+    MUST be that id. The id after `reached from` is a cue this walk has ALREADY opened; naming \
+    it scores nothing and wastes the round. kind and status are what sort of thing it is \
     and where it stands: an open-issue that is still `open` names something unresolved and \
     usually carries what a notebook lacks, while an `observation` often restates a lesson \
     already drawn from the incident next to it. A `fix` that is `active` is current practice; a \
@@ -293,25 +334,11 @@ impl Judge for HttpJudge {
         // the only content signal available and it had to guess the rest.
         // `unvisited` is the other half — what a candidate leads to, which
         // nothing in the listing carried before.
-        let listing: Vec<String> = candidates
-            .iter()
-            .map(|c| {
-                format!(
-                    "  {} --{}--> {} [{}/{}]: {} ({} unvisited neighbors)",
-                    c.from,
-                    c.via.label(),
-                    c.cue,
-                    kind_label(c.kind),
-                    status_label(c.status),
-                    crate::view::one_line_within(&c.claim, CLAIM_IN_LISTING),
-                    c.unvisited,
-                )
-            })
-            .collect();
+        let listing = candidate_listing(candidates);
         let user = format!(
             "{view}\n\n---\n\nBEAM WIDTH: {}\n\nCANDIDATES:\n{}",
             budget.beam_width,
-            listing.join("\n")
+            listing
         );
         let wire: Wire = self.client.complete_json(SCORE_SYSTEM, &user).await?;
 
@@ -391,5 +418,73 @@ impl Judge for HttpJudge {
             .map(|f| ExaminedFinding { question_idx: f.question_idx, text: f.text, stale: f.stale })
             .collect();
         Ok(ExamineDecision { findings })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knowledge_core::cue::{Kind, Status};
+    use knowledge_core::EdgeType;
+
+    fn candidate(cue: &str, from: &str, claim: &str, unvisited: usize) -> FrontierCandidate {
+        FrontierCandidate {
+            cue: cue.to_string(),
+            from: from.to_string(),
+            via: EdgeType::EvidenceFor,
+            kind: Kind::Incident,
+            status: Status::Resolved,
+            claim: claim.to_string(),
+            unvisited,
+        }
+    }
+
+    #[test]
+    fn the_candidate_id_comes_before_the_one_it_was_reached_from() {
+        // The failure this guards: the old `from --edge--> cue` shape put
+        // the already-opened cue first, and a judge asked to return ids
+        // returned that one. Every score was then discarded as not-offered
+        // and the round produced nothing.
+        let out = candidate_listing(&[candidate("n017", "n018", "the cache served a stale 301", 4)]);
+        let head = out.lines().next().expect("a first line");
+
+        let cue_at = head.find("n017").expect("the candidate id");
+        let from_at = head.find("n018").expect("the id it came from");
+        assert!(cue_at < from_at, "the candidate must be named first: {head}");
+        assert!(head.contains("candidate n017"), "and be labelled as such: {head}");
+        assert!(head.contains("reached from n018"), "{head}");
+    }
+
+    #[test]
+    fn each_candidate_carries_kind_status_and_reachability() {
+        let out = candidate_listing(&[candidate("n017", "n018", "the cache served a stale 301", 4)]);
+        assert!(out.contains("[incident/resolved]"), "{out}");
+        assert!(out.contains("4 unvisited neighbors"), "{out}");
+        assert!(out.contains("claim: the cache served a stale 301"), "{out}");
+
+        // Pluralisation, because "1 unvisited neighbors" reads as a bug in
+        // the walk rather than a fact about the graph.
+        let one = candidate_listing(&[candidate("n017", "n018", "c", 1)]);
+        assert!(one.contains("1 unvisited neighbor ") || one.contains("1 unvisited neighbor\n"), "{one}");
+    }
+
+    #[test]
+    fn a_long_claim_is_trimmed_and_never_breaks_the_line_structure() {
+        // Two lines per candidate is the contract the prompt describes; a
+        // claim with a newline in it would silently add a third.
+        let claim = "shipping a 301 with no Cache-Control\nsilently broke ".repeat(12);
+        let out = candidate_listing(&[candidate("n017", "n018", &claim, 0)]);
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.lines().nth(1).expect("claim line").contains('…'), "{out}");
+    }
+
+    #[test]
+    fn candidates_are_separated_so_two_do_not_run_together() {
+        let out = candidate_listing(&[
+            candidate("n017", "n018", "first", 1),
+            candidate("n019", "n018", "second", 2),
+        ]);
+        assert_eq!(out.lines().count(), 4, "{out}");
+        assert!(out.lines().nth(2).expect("second header").contains("candidate n019"), "{out}");
     }
 }

@@ -31,13 +31,17 @@ use crate::progress::WalkProgress;
 ///   destination.
 /// * v5-reachability — adds each candidate's kind/status to the listing,
 ///   and requires a one-sentence `why` per score, recorded in the trace.
+/// * v6-reachability — the candidate id leads its listing entry and is
+///   labelled (v5 opened with the cue it was reached from, and the judge
+///   returned that one), and the planner must ask one question about
+///   current state so a walk doesn't stop at the diagnosis.
 ///
 /// That last one is named rather than numbered on purpose. The
 /// `score-prompt-v4` branch forked from v3 and has its own v4..v6 meaning
 /// entirely different things, so a trace tagged plain "v4" would not say
 /// which of the two experiments produced it — which is the whole reason
 /// `Env` carries this field.
-const PROMPT_VERSION: &str = "v5-reachability";
+const PROMPT_VERSION: &str = "v6-reachability";
 
 const EDGE_TYPES: [EdgeType; 9] = [
     EdgeType::Supersedes,

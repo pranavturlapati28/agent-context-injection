@@ -355,6 +355,31 @@ pub struct NeighborsArgs {
     pub ty: Option<EdgeType>,
 }
 
+/// When a walk becomes eligible to stop on the agent's verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinRounds {
+    /// Ask from round N onward, and otherwise let the agent decide.
+    Fixed(usize),
+    /// Never stop while the previous round kept a finding, with
+    /// `CONDITIONAL_FLOOR` rounds underneath.
+    Conditional,
+}
+
+/// Rounds that run before `Conditional` starts consulting progress at all.
+/// Early rounds are the ones where "kept nothing" is as likely to mean a
+/// poor first anchor as a finished walk, so progress isn't yet a signal
+/// worth acting on.
+pub const CONDITIONAL_FLOOR: usize = 2;
+
+fn parse_min_rounds(raw: &str) -> Result<MinRounds, String> {
+    if raw.eq_ignore_ascii_case("conditional") {
+        return Ok(MinRounds::Conditional);
+    }
+    raw.parse::<usize>().map(MinRounds::Fixed).map_err(|_| {
+        format!("expected a number of rounds or `conditional`, got {raw:?}")
+    })
+}
+
 #[derive(Args)]
 pub struct WalkArgs {
     /// What the walk should try to find out.
@@ -368,12 +393,15 @@ pub struct WalkArgs {
     #[arg(long, default_value_t = 6)]
     pub max_rounds: usize,
 
-    /// Rounds to run before the agent is asked whether it's finished.
-    /// Stopping after two opens on a store of any size is almost never
-    /// right, and the agent saying "done" on round one is the cheapest way
-    /// for that to happen. Costs a few extra opens on simple questions.
-    #[arg(long, default_value_t = 2)]
-    pub min_rounds: usize,
+    /// How long the walk runs before it may stop on the agent's say-so:
+    /// a number of rounds, or `conditional`.
+    ///
+    /// `conditional` (the default) keeps going for as long as the walk is
+    /// still finding things — after any round that kept a finding it runs
+    /// another without asking — with a floor of 2 rounds underneath. A
+    /// plain number is a fixed floor and nothing more.
+    #[arg(long, default_value = "conditional", value_parser = parse_min_rounds)]
+    pub min_rounds: MinRounds,
 
     #[arg(long, default_value_t = 4)]
     pub beam_width: usize,

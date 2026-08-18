@@ -49,11 +49,24 @@ pub struct Budget {
     ///
     /// A walk that stops after two opens on a store of thirty cues has
     /// almost certainly stopped too early, and the judge saying "done" on
-    /// round 1 is the single cheapest way for that to happen. Holding the
-    /// question back costs a few extra opens on genuinely simple tasks and
-    /// removes the whole failure mode on the rest.
+    /// round 1 is the single cheapest way for that to happen. A floor
+    /// removes that, at the cost of a few extra opens on simple tasks.
     #[serde(default)]
     pub min_rounds: usize,
+
+    /// Also refuse to stop while the walk is still finding things: after a
+    /// round that kept at least one finding, run another regardless of what
+    /// `check_done` would say.
+    ///
+    /// Better than a floor alone, which is a guess about how long this
+    /// particular question needs. Progress is the thing the floor was
+    /// standing in for, and it's already measured — a round that kept
+    /// nothing is the real signal that the walk has stopped paying, and a
+    /// round that kept something is evidence it hasn't. The floor stays
+    /// underneath for the opening rounds, where "kept nothing" is as likely
+    /// to mean a bad first anchor as a finished walk.
+    #[serde(default)]
+    pub require_progress: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -350,7 +363,7 @@ mod tests {
     }
 
     fn budget() -> Budget {
-        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0 }
+        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false }
     }
 
     fn nb(questions: usize) -> Notebook {

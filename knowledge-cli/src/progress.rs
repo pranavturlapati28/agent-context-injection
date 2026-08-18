@@ -296,7 +296,7 @@ mod tests {
                 store_cue_count: 3,
                 store_index_hash: "hash".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 10, min_rounds: 0 },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 10, min_rounds: 0, require_progress: false },
         );
         nb.spent = Spent { rounds: 2, opens: 4, descents: 2, llm_calls: 0, tokens: 0 };
         nb

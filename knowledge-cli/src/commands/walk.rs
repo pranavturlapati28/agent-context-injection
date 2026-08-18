@@ -12,7 +12,7 @@ use knowledge_core::{Actor, EdgeProposal, EdgeType, Knowledge, TraceEvent};
 use knowledge_walk::commands::walk::walk_with;
 use knowledge_walk::llm::HttpJudge;
 
-use crate::cli::WalkArgs;
+use crate::cli::{CONDITIONAL_FLOOR, MinRounds, WalkArgs};
 use crate::commands::accept_edge_proposal::{classify, Classification};
 use crate::interactive::prompt;
 use crate::progress::WalkProgress;
@@ -85,8 +85,15 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
         store_cue_count: cues.len(),
         store_index_hash,
     };
+    let (min_rounds, require_progress) = match args.min_rounds {
+        MinRounds::Fixed(n) => (n, false),
+        MinRounds::Conditional => (CONDITIONAL_FLOOR, true),
+    };
     let budget = Budget {
-        min_rounds: args.min_rounds.min(args.max_rounds),
+        // Clamped: a floor above max_rounds would mean the agent is never
+        // asked at all and every walk ends on Budget.
+        min_rounds: min_rounds.min(args.max_rounds),
+        require_progress,
         max_rounds: args.max_rounds,
         beam_width: args.beam_width,
         max_opens: args.max_opens,

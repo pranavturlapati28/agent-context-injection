@@ -859,7 +859,7 @@ fn test_env() -> Env {
 }
 
 fn test_budget() -> Budget {
-    Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0 }
+    Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false }
 }
 
 #[test]

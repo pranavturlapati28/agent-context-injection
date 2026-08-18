@@ -347,6 +347,9 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         let round = nb.spent.rounds + 1;
 
         let mut next_candidates: Vec<FrontierCandidate> = Vec::new();
+        // Findings this round actually absorbed — dives included, and after
+        // every drop. What `Budget::require_progress` reads.
+        let entries_before_round = nb.entries.len();
 
         for cue_id in std::mem::take(&mut frontier) {
             if visited.contains(&cue_id) {
@@ -616,11 +619,20 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         // that legitimately finishes on its last allowed round is recorded
         // as Answered/NoGain — not misattributed to Budget just because
         // there happened to be no rounds left to confirm it further.
-        // Below the floor the judge isn't asked at all — which also saves
-        // the call. A walk that stops after two opens on a store of thirty
-        // cues has almost certainly stopped too early, and "done" on round
-        // one is the cheapest way for that to happen.
-        let done = if nb.spent.rounds < nb.budget.min_rounds {
+        let kept_this_round = nb.entries.len() - entries_before_round;
+
+        // Two reasons not to ask, and neither spends the call.
+        //
+        // Below the floor: a walk that stops after two opens on a store of
+        // thirty cues has almost certainly stopped too early.
+        //
+        // Still productive: the round just finished added findings, so the
+        // walk is demonstrably still paying and there is nothing to weigh
+        // yet. Only a round that added nothing is evidence it has stopped,
+        // and that is the round the judge gets asked about.
+        let below_floor = nb.spent.rounds < nb.budget.min_rounds;
+        let still_productive = nb.budget.require_progress && kept_this_round > 0;
+        let done = if below_floor || still_productive {
             DoneDecision { done: false, reason: None }
         } else {
             observer.phase_start(&Phase::CheckingDone);
@@ -835,7 +847,7 @@ mod tests {
     }
 
     fn budget(max_rounds: usize) -> Budget {
-        Budget { max_rounds, beam_width: 2, max_opens: 10, max_descents: 5, min_rounds: 0 }
+        Budget { max_rounds, beam_width: 2, max_opens: 10, max_descents: 5, min_rounds: 0, require_progress: false }
     }
 
     fn env() -> Env {
@@ -2313,5 +2325,128 @@ mod tests {
 
         assert_eq!(nb.spent.rounds, 2, "round 1 cannot end the walk");
         assert!(nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue, .. } if cue == &n2)));
+    }
+
+    #[tokio::test]
+    async fn a_productive_round_is_never_asked_whether_it_should_stop() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let chain: Vec<String> = (0..3).map(|i| add_cue(&mut k, &format!("claim {i}"))).collect();
+        for pair in chain.windows(2) {
+            k.link(&pair[0], EdgeType::Related, &pair[1]).unwrap();
+        }
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&chain[0])],
+            considered: 3,
+            why: "start here".to_string(),
+        });
+        // Round 1 keeps a finding, so check_done is not asked. Round 2 keeps
+        // nothing, so it is — and says stop. Only one push_done is scripted:
+        // if walk() asked after the productive round, MockJudge would panic.
+        judge.push_extract(ExtractDecision {
+            entries: vec![entry(0, &chain[0], "something worth keeping")],
+            descend: vec![],
+            missing_edges: vec![],
+        });
+        judge.push_score(ScoreDecision {
+            candidates: vec![Candidate {
+                cue: chain[1].clone(),
+                from: chain[0].clone(),
+                via: EdgeType::Related,
+                score: 0.9,
+                why: "unopened".to_string(),
+            }],
+            taken: vec![chain[1].clone()],
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let mut b = budget(5);
+        b.min_rounds = 0;
+        b.require_progress = true;
+        let nb = walk(&root, "task".to_string(), b, &judge, env(), false).await.unwrap();
+
+        assert_eq!(nb.spent.rounds, 2, "the productive round must not have been able to stop");
+        assert!(nb.trace.iter().any(|t| matches!(
+            t.event,
+            TraceEvent::Done { reason: DoneReason::Answered }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_round_that_kept_nothing_may_stop_immediately() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let n2 = add_cue(&mut k, "second claim");
+        k.link(&n1, EdgeType::Related, &n2).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 2,
+            why: "start here".to_string(),
+        });
+        // Nothing kept, so the walk is eligible to stop on round 1 — the
+        // progress rule is not a floor and must not act like one.
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::NoGain) });
+
+        let mut b = budget(5);
+        b.min_rounds = 0;
+        b.require_progress = true;
+        let nb = walk(&root, "task".to_string(), b, &judge, env(), false).await.unwrap();
+
+        assert_eq!(nb.spent.rounds, 1);
+        assert!(!nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue, .. } if cue == &n2)));
+    }
+
+    #[tokio::test]
+    async fn the_floor_still_applies_underneath_the_progress_rule() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let n2 = add_cue(&mut k, "second claim");
+        k.link(&n1, EdgeType::Related, &n2).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 2,
+            why: "start here".to_string(),
+        });
+        // Round 1 keeps nothing — under the progress rule alone that would
+        // be enough to stop. The floor is what carries it into round 2,
+        // where a bad first anchor still has a chance to be corrected.
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_score(ScoreDecision {
+            candidates: vec![Candidate {
+                cue: n2.clone(),
+                from: n1.clone(),
+                via: EdgeType::Related,
+                score: 0.9,
+                why: "unopened".to_string(),
+            }],
+            taken: vec![n2.clone()],
+        });
+        judge.push_extract(ExtractDecision {
+            entries: vec![entry(0, &n2, "found on the second round")],
+            descend: vec![],
+            missing_edges: vec![],
+        });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let mut b = budget(5);
+        b.min_rounds = 2;
+        b.require_progress = true;
+        let nb = walk(&root, "task".to_string(), b, &judge, env(), false).await.unwrap();
+
+        assert!(nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue, .. } if cue == &n2)));
+        assert_eq!(nb.entries.len(), 1, "the finding the floor bought");
     }
 }

@@ -1024,7 +1024,7 @@ mod tests {
                 store_cue_count: 3,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0 },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0, require_progress: false },
         );
         nb.record(TraceEvent::Scored {
             round: 1,
@@ -1082,7 +1082,7 @@ mod tests {
                 store_cue_count: 17,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0 },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0, require_progress: false },
         );
         // Two candidates offered, none scored — the reported failure. This
         // round used to render as nothing at all, so the one round worth
@@ -1108,7 +1108,7 @@ mod tests {
                 store_cue_count: 0,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0, min_rounds: 0 },
+            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0, min_rounds: 0, require_progress: false },
         );
         assert!(!notebook(&nb, &HashMap::new()).contains("## Scoring"));
     }

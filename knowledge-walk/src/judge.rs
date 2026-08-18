@@ -35,6 +35,21 @@ pub struct FrontierCandidate {
     pub cue: String,
     pub from: String,
     pub via: knowledge_core::EdgeType,
+    /// The candidate's own claim. Without it the scorer is ranking bare
+    /// ids and edge labels — it has no way to tell whether `n019` restates
+    /// something the notebook already has or opens a subject nothing has
+    /// touched, so it falls back to the edge type as a proxy for content.
+    pub claim: String,
+    /// How many of this candidate's own neighbours the walk hasn't opened.
+    ///
+    /// The scorer otherwise judges a candidate purely on what it says,
+    /// which under-rates a hub: a cue whose claim adds nothing new but
+    /// which sits between what's known and what isn't is a route, and
+    /// scoring it on its claim alone closes the only door to everything
+    /// behind it. Counted against `visited` at the moment the candidate is
+    /// collected, so a cue opened later in the same round still counts as
+    /// unvisited here — a slight over-count that decays as the round runs.
+    pub unvisited: usize,
 }
 
 /// One starting cue, with the case for it. Anchors are picked with the
@@ -183,6 +198,10 @@ mod mock {
     /// message if the script runs out rather than hanging or guessing.
     #[derive(Default)]
     pub struct MockJudge {
+        /// Every candidate list `score_frontier` was handed, in order, so a
+        /// test can assert on what walk() computed rather than only on what
+        /// it did with the answer.
+        pub seen_candidates: RefCell<Vec<Vec<FrontierCandidate>>>,
         plan: RefCell<VecDeque<Vec<Question>>>,
         select_anchors: RefCell<VecDeque<AnchorDecision>>,
         extract: RefCell<VecDeque<ExtractDecision>>,
@@ -265,9 +284,10 @@ mod mock {
         async fn score_frontier(
             &self,
             _view: &str,
-            _candidates: &[FrontierCandidate],
+            candidates: &[FrontierCandidate],
             _budget: &Budget,
         ) -> Result<ScoreDecision, JudgeError> {
+            self.seen_candidates.borrow_mut().push(candidates.to_vec());
             Ok(self
                 .score_frontier
                 .borrow_mut()

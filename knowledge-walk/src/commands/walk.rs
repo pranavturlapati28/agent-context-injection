@@ -102,6 +102,20 @@ fn retain_noting<O: WalkObserver>(
     journal.note_dropped(cue_id, before - entries.len(), reason);
 }
 
+/// How many of `id`'s neighbours the walk hasn't opened yet — the
+/// reachability half of a candidate's worth. Read off the adjacency
+/// snapshot rather than the store, so it costs nothing per candidate.
+fn unvisited_neighbours(
+    adjacent: &HashMap<&str, HashSet<&str>>,
+    visited: &HashSet<String>,
+    id: &str,
+) -> usize {
+    adjacent
+        .get(id)
+        .map(|nbrs| nbrs.iter().filter(|n| !visited.contains(**n)).count())
+        .unwrap_or(0)
+}
+
 /// How many edge proposals were dropped as redundant, for `walk()`'s
 /// stderr line. Tracked rather than silently discarded: a run where every
 /// proposal is filtered means `extract` is spending its attention noticing
@@ -508,15 +522,26 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
                             cue: succ.clone(),
                             from: cue_id.clone(),
                             via: EdgeType::SupersededBy,
+                            // The successor's claim, not the superseded
+                            // cue's — the whole point of resolving through
+                            // is that the stale text is not what's offered.
+                            claim: by_id
+                                .get(succ.as_str())
+                                .map(|c| c.claim.clone())
+                                .unwrap_or_default(),
+                            unvisited: unvisited_neighbours(&adjacent, &visited, succ),
                         });
                     }
                     continue;
                 }
 
+                let unvisited = unvisited_neighbours(&adjacent, &visited, &n.id);
                 next_candidates.push(FrontierCandidate {
                     cue: n.id,
                     from: cue_id.clone(),
                     via: n.ty,
+                    claim: n.claim,
+                    unvisited,
                 });
             }
         }
@@ -1765,5 +1790,49 @@ mod tests {
             TraceEvent::Skipped { why, stage: SkipStage::Frontier, .. }
                 if why.contains("more anchors than the beam is wide")
         )));
+    }
+
+    #[tokio::test]
+    async fn candidates_carry_their_claim_and_how_much_they_open_up() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        // hub has three neighbours beyond the anchor; leaf has none.
+        let anchor_cue = add_cue(&mut k, "the anchor");
+        let hub = add_cue(&mut k, "a claim that restates what is already known");
+        let leaf = add_cue(&mut k, "a dead end");
+        let far: Vec<String> =
+            (0..3).map(|i| add_cue(&mut k, &format!("behind the hub {i}"))).collect();
+        k.link(&anchor_cue, EdgeType::Related, &hub).unwrap();
+        k.link(&anchor_cue, EdgeType::Related, &leaf).unwrap();
+        for f in &far {
+            k.link(&hub, EdgeType::Related, f).unwrap();
+        }
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&anchor_cue)],
+            considered: 6,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+        judge.push_score(ScoreDecision { candidates: vec![], taken: vec![] });
+
+        let _ = walk(&root, "task".to_string(), budget(5), &judge, env(), false).await.unwrap();
+
+        let seen = judge.seen_candidates.borrow();
+        let offered = seen.first().expect("one scoring round");
+        let hub_c = offered.iter().find(|c| c.cue == hub).expect("hub offered");
+        let leaf_c = offered.iter().find(|c| c.cue == leaf).expect("leaf offered");
+
+        // The claim is what the scorer was missing entirely — it had ids
+        // and edge labels and nothing about what a cue actually says.
+        assert_eq!(hub_c.claim, "a claim that restates what is already known");
+        assert_eq!(leaf_c.claim, "a dead end");
+
+        // The anchor is visited and must not count toward either.
+        assert_eq!(hub_c.unvisited, 3, "the three cues only reachable through the hub");
+        assert_eq!(leaf_c.unvisited, 0, "a dead end opens nothing");
     }
 }

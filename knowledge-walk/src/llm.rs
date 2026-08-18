@@ -18,6 +18,11 @@ impl HttpJudge {
     }
 }
 
+/// How much of a candidate's claim goes in the scoring listing. Long enough
+/// to tell two claims apart at a glance; a frontier can hold a dozen of
+/// these and the full text of each would bury the notebook above it.
+const CLAIM_IN_LISTING: usize = 140;
+
 const PLAN_SYSTEM: &str = "You break a research task into the specific, checkable questions \
     a graph walk should try to answer. Return JSON only: {\"questions\": [\"...\", \"...\"]}. \
     2 to 4 questions. THE TASK IS THE ONLY SOURCE OF SUBJECT MATTER. Every question must be one \
@@ -66,10 +71,22 @@ const EXAMINE_SYSTEM: &str = "You're looking at one source's actual verbatim tex
     empty if, on reading it, there's nothing here worth keeping beyond what was already known.";
 
 const SCORE_SYSTEM: &str = "You're scoring which candidate cues are worth opening next in a \
-    graph walk, given what's already been found. Down-score anything the found-so-far list \
-    already covers — re-collecting the same fact from a different angle wastes budget. Return \
-    JSON only: {\"scores\": [{\"cue\": \"n002\", \"score\": 0.0}], \"taken\": [\"n002\"]}. \
-    score is 0.0-1.0; taken is the subset worth opening next, within the stated beam width.";
+    graph walk, given what's already been found. Return JSON only: {\"scores\": [{\"cue\": \
+    \"n002\", \"score\": 0.0}], \"taken\": [\"n002\"]}. score is 0.0-1.0; taken is the \
+    subset worth opening next, within the stated beam width.\n\n\
+    Each candidate is shown as `from --edge--> candidate: claim (N unvisited neighbors)`. The \
+    claim is what that cue says; the count is how many of its own neighbors this walk has not \
+    opened.\n\n\
+    A candidate is worth opening for either of two reasons, and you should score for both:\n\
+    1. It would add a finding the notebook lacks.\n\
+    2. It is a step toward findings the notebook lacks — a candidate whose own claim restates \
+    what you already know, but which has unvisited neighbors, is a route, not a repeat. Score \
+    it on where it leads.\n\n\
+    A cue with several unvisited neighbors that sits between what you know and what you don't \
+    is often the highest-value open available, even when its claim adds nothing by itself. \
+    Down-score a candidate only when it both restates what the notebook already has AND leads \
+    nowhere new — re-collecting a known fact from a dead end is the one case that wastes \
+    budget outright.";
 
 const DONE_SYSTEM: &str = "You decide whether a graph walk should stop. Return JSON only: \
     {\"done\": true|false, \"reason\": \"Answered\" | \"NoGain\"}. reason is only meaningful \
@@ -232,9 +249,23 @@ impl Judge for HttpJudge {
             taken: Vec<String>,
         }
 
+        // The claim is the substance of the decision and was missing
+        // entirely: the scorer saw ids and edge labels, so the edge type was
+        // the only content signal available and it had to guess the rest.
+        // `unvisited` is the other half — what a candidate leads to, which
+        // nothing in the listing carried before.
         let listing: Vec<String> = candidates
             .iter()
-            .map(|c| format!("  {} --{}--> {}", c.from, c.via.label(), c.cue))
+            .map(|c| {
+                format!(
+                    "  {} --{}--> {}: {} ({} unvisited neighbors)",
+                    c.from,
+                    c.via.label(),
+                    c.cue,
+                    crate::view::one_line_within(&c.claim, CLAIM_IN_LISTING),
+                    c.unvisited,
+                )
+            })
             .collect();
         let user = format!(
             "{view}\n\n---\n\nBEAM WIDTH: {}\n\nCANDIDATES:\n{}",

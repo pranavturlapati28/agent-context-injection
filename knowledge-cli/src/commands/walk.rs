@@ -25,7 +25,17 @@ use crate::progress::WalkProgress;
 /// * v3 — the store sample demoted to vocabulary-only (v2's planner wrote
 ///   questions about whatever was in the sample), and anchors made to name
 ///   the question they serve.
-const PROMPT_VERSION: &str = "v3";
+/// * v4-reachability — the scorer is given each candidate's claim (it saw
+///   only ids and edge labels before) and a count of that candidate's
+///   unopened neighbours, and told to score a route as well as a
+///   destination.
+///
+/// That last one is named rather than numbered on purpose. The
+/// `score-prompt-v4` branch forked from v3 and has its own v4..v6 meaning
+/// entirely different things, so a trace tagged plain "v4" would not say
+/// which of the two experiments produced it — which is the whole reason
+/// `Env` carries this field.
+const PROMPT_VERSION: &str = "v4-reachability";
 
 const EDGE_TYPES: [EdgeType; 9] = [
     EdgeType::Supersedes,

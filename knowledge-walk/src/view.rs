@@ -60,11 +60,19 @@ pub fn summary(nb: &Notebook) -> String {
 /// isn't a half-word. The full text lives in the notebook; this is only ever
 /// meant to be recognizable, not complete.
 fn gist(text: &str) -> String {
+    one_line_within(text, GIST_CHARS)
+}
+
+/// Collapses whitespace and trims to `max` chars on a word boundary, so the
+/// tail isn't a half-word. Shared with the candidate listing in `crate::llm`
+/// — both are prompt text that has to stay on one line, and a claim with a
+/// newline in it would break a listing the same way it breaks this view.
+pub(crate) fn one_line_within(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= GIST_CHARS {
+    if text.chars().count() <= max {
         return text;
     }
-    let cut: String = text.chars().take(GIST_CHARS).collect();
+    let cut: String = text.chars().take(max).collect();
     let cut = match cut.rsplit_once(' ') {
         Some((head, _)) if !head.is_empty() => head.to_string(),
         _ => cut,

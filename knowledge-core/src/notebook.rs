@@ -142,6 +142,19 @@ pub struct Candidate {
     pub from: String,
     pub via: EdgeType,
     pub score: f32,
+    /// The judge's stated reason for the score, in its own words.
+    ///
+    /// Nothing reads this — it changes no behaviour. It exists because a
+    /// bare number says a candidate lost without saying what it lost on,
+    /// and "scored 0.2" is equally consistent with judging it redundant,
+    /// misreading the edge type, or not recognising the claim. Those call
+    /// for opposite fixes, and telling them apart from scores alone means
+    /// guessing across runs.
+    ///
+    /// Empty when the judge didn't give one, and on any trace written
+    /// before this field existed.
+    #[serde(default)]
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -558,10 +558,18 @@ fn render_trace(trace: &[TracedEvent]) -> Vec<String> {
                     .iter()
                     .map(|c| {
                         let mark = if taken.contains(&c.cue) { "✓" } else { "" };
-                        format!("{}({:.2}){mark}", c.cue, c.score)
+                        // The reason is the whole point of recording it, so
+                        // it goes in the row rather than only in the JSON —
+                        // a score without one says a candidate lost but not
+                        // what it lost on.
+                        if c.why.is_empty() {
+                            format!("{}({:.2}){mark}", c.cue, c.score)
+                        } else {
+                            format!("{}({:.2}){mark} — {}", c.cue, c.score, one_line(&c.why))
+                        }
                     })
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join("; ");
                 Some(format!("r{round} {cands}"))
             }
             _ => None,

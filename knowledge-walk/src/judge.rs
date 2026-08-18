@@ -35,6 +35,12 @@ pub struct FrontierCandidate {
     pub cue: String,
     pub from: String,
     pub via: knowledge_core::EdgeType,
+    /// What kind of cue this is, and where it sits in its lifecycle. An
+    /// open issue is far more likely to carry something the notebook lacks
+    /// than an observation restating a lesson already drawn, and a scorer
+    /// shown only an id and an edge type cannot tell those apart.
+    pub kind: knowledge_core::cue::Kind,
+    pub status: knowledge_core::cue::Status,
     /// The candidate's own claim. Without it the scorer is ranking bare
     /// ids and edge labels — it has no way to tell whether `n019` restates
     /// something the notebook already has or opens a subject nothing has

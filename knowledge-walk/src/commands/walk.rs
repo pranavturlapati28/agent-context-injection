@@ -518,17 +518,18 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
                         if visited.contains(succ) || !known_ids.contains(succ) {
                             continue;
                         }
+                        // The successor's own claim/kind/status, not the
+                        // superseded cue's — the whole point of resolving
+                        // through is that the stale cue is not what's
+                        // being offered.
+                        let Some(target) = by_id.get(succ.as_str()) else { continue };
                         next_candidates.push(FrontierCandidate {
                             cue: succ.clone(),
                             from: cue_id.clone(),
                             via: EdgeType::SupersededBy,
-                            // The successor's claim, not the superseded
-                            // cue's — the whole point of resolving through
-                            // is that the stale text is not what's offered.
-                            claim: by_id
-                                .get(succ.as_str())
-                                .map(|c| c.claim.clone())
-                                .unwrap_or_default(),
+                            kind: target.kind,
+                            status: target.status,
+                            claim: target.claim.clone(),
                             unvisited: unvisited_neighbours(&adjacent, &visited, succ),
                         });
                     }
@@ -536,10 +537,21 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
                 }
 
                 let unvisited = unvisited_neighbours(&adjacent, &visited, &n.id);
+                // `Neighbor` carries status but not kind, and both come off
+                // the snapshot anyway, so take them from one place.
+                let Some(target) = by_id.get(n.id.as_str()) else {
+                    // Can't happen — every edge target exists (validation
+                    // #3) and the snapshot is the same read. Skipping beats
+                    // inventing a kind for a cue we can't see.
+                    nb.warn(format!("{}: neighbour {} is not in the store snapshot", cue_id, n.id));
+                    continue;
+                };
                 next_candidates.push(FrontierCandidate {
                     cue: n.id,
                     from: cue_id.clone(),
                     via: n.ty,
+                    kind: target.kind,
+                    status: target.status,
                     claim: n.claim,
                     unvisited,
                 });
@@ -692,6 +704,21 @@ mod tests {
             edges: HashMap::new(),
         };
         k.add_cue(cue).expect("add_cue");
+        id
+    }
+
+    fn add_kinded_cue(k: &mut Knowledge, claim: &str, kind: Kind, status: Status) -> String {
+        let id = k.next_id().expect("next_id");
+        k.add_cue(Cue {
+            id: id.clone(),
+            claim: claim.to_string(),
+            kind,
+            status,
+            valid: Validity::Timeless,
+            context_path: Vec::new(),
+            edges: HashMap::new(),
+        })
+        .expect("add_cue");
         id
     }
 
@@ -871,6 +898,7 @@ mod tests {
                 from: n1.clone(),
                 via: EdgeType::Related,
                 score: 0.9,
+                why: String::new(),
             }],
             taken: vec![n2.clone()],
         });
@@ -887,6 +915,7 @@ mod tests {
                 from: n2.clone(),
                 via: EdgeType::Related,
                 score: 0.1,
+                why: String::new(),
             }],
             taken: vec![],
         });
@@ -948,8 +977,8 @@ mod tests {
         judge.push_done(DoneDecision { done: false, reason: None });
         judge.push_score(ScoreDecision {
             candidates: vec![
-                Candidate { cue: n2.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.9 },
-                Candidate { cue: n3.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.1 },
+                Candidate { cue: n2.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.9, why: String::new() },
+                Candidate { cue: n3.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.1, why: String::new() },
             ],
             taken: vec![n2.clone()],
         });
@@ -993,8 +1022,8 @@ mod tests {
         // that was never offered at all.
         judge.push_score(ScoreDecision {
             candidates: vec![
-                Candidate { cue: n2.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.9 },
-                Candidate { cue: n3.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.8 },
+                Candidate { cue: n2.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.9, why: String::new() },
+                Candidate { cue: n3.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.8, why: String::new() },
             ],
             taken: vec![n2.clone(), n3.clone(), "n099".to_string()],
         });
@@ -1268,6 +1297,7 @@ mod tests {
                 from: n1.clone(),
                 via: EdgeType::SupersededBy,
                 score: 0.9,
+                why: String::new(),
             }],
             taken: vec![successor.clone()],
         });
@@ -1351,6 +1381,7 @@ mod tests {
                 from: n1.clone(),
                 via: EdgeType::SupersededBy,
                 score: 0.5,
+                why: String::new(),
             }],
             taken: vec![],
         });
@@ -1408,6 +1439,7 @@ mod tests {
                 from: n1.clone(),
                 via: EdgeType::Related,
                 score: 0.9,
+                why: String::new(),
             }],
             taken: vec![n2.clone()],
         });
@@ -1605,6 +1637,7 @@ mod tests {
                 from: n1.clone(),
                 via: EdgeType::Related,
                 score: 0.9,
+                why: String::new(),
             }],
             taken: vec![n2.clone()],
         });
@@ -1834,5 +1867,72 @@ mod tests {
         // The anchor is visited and must not count toward either.
         assert_eq!(hub_c.unvisited, 3, "the three cues only reachable through the hub");
         assert_eq!(leaf_c.unvisited, 0, "a dead end opens nothing");
+    }
+
+    #[tokio::test]
+    async fn candidates_carry_kind_and_status_and_the_reason_reaches_the_trace() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let incident = add_kinded_cue(&mut k, "the outage", Kind::Incident, Status::Resolved);
+        let issue = add_kinded_cue(&mut k, "still unexplained", Kind::OpenIssue, Status::Open);
+        let obs = add_kinded_cue(&mut k, "a lesson already drawn", Kind::Observation, Status::Open);
+        k.link(&incident, EdgeType::Related, &issue).unwrap();
+        k.link(&incident, EdgeType::Related, &obs).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&incident)],
+            considered: 3,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+        judge.push_score(ScoreDecision {
+            candidates: vec![
+                Candidate {
+                    cue: issue.clone(),
+                    from: incident.clone(),
+                    via: EdgeType::Related,
+                    score: 0.9,
+                    why: "open issue, nothing in the notebook addresses it".to_string(),
+                },
+                Candidate {
+                    cue: obs.clone(),
+                    from: incident.clone(),
+                    via: EdgeType::Related,
+                    score: 0.1,
+                    why: "restates the lesson already filed under Q0".to_string(),
+                },
+            ],
+            taken: vec![issue.clone()],
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let nb = walk(&root, "task".to_string(), budget(5), &judge, env(), false).await.unwrap();
+
+        // What the scorer was actually shown. Without kind/status it can
+        // only tell these two apart by their claims.
+        let seen = judge.seen_candidates.borrow();
+        let offered = seen.first().expect("one scoring round");
+        let issue_c = offered.iter().find(|c| c.cue == issue).expect("issue offered");
+        let obs_c = offered.iter().find(|c| c.cue == obs).expect("observation offered");
+        assert_eq!((issue_c.kind, issue_c.status), (Kind::OpenIssue, Status::Open));
+        assert_eq!((obs_c.kind, obs_c.status), (Kind::Observation, Status::Open));
+
+        // And the reason survives into the saved trace, which is the only
+        // place the losing candidate's rationale is recoverable at all.
+        let scored: Vec<&Candidate> = nb
+            .trace
+            .iter()
+            .filter_map(|t| match &t.event {
+                TraceEvent::Scored { candidates, .. } => Some(candidates),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let loser = scored.iter().find(|c| c.cue == obs).expect("the observation was scored");
+        assert_eq!(loser.why, "restates the lesson already filed under Q0");
     }
 }

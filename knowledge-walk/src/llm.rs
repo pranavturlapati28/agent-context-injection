@@ -23,6 +23,33 @@ impl HttpJudge {
 /// these and the full text of each would bury the notebook above it.
 const CLAIM_IN_LISTING: usize = 140;
 
+/// A scoring reason is one sentence; this is the ceiling, not the target.
+const WHY_IN_TRACE: usize = 200;
+
+/// Kind/status as the scorer sees them — the same words `render::cue_index`
+/// shows a person, so a trace and the listing that produced it read alike.
+fn kind_label(k: knowledge_core::cue::Kind) -> &'static str {
+    use knowledge_core::cue::Kind;
+    match k {
+        Kind::Decision => "decision",
+        Kind::Incident => "incident",
+        Kind::OpenIssue => "open-issue",
+        Kind::Fix => "fix",
+        Kind::Invariant => "invariant",
+        Kind::Observation => "observation",
+    }
+}
+
+fn status_label(s: knowledge_core::cue::Status) -> &'static str {
+    use knowledge_core::cue::Status;
+    match s {
+        Status::Active => "active",
+        Status::Open => "open",
+        Status::Resolved => "resolved",
+        Status::Superseded => "superseded",
+    }
+}
+
 const PLAN_SYSTEM: &str = "You break a research task into the specific, checkable questions \
     a graph walk should try to answer. Return JSON only: {\"questions\": [\"...\", \"...\"]}. \
     2 to 4 questions. THE TASK IS THE ONLY SOURCE OF SUBJECT MATTER. Every question must be one \
@@ -72,11 +99,18 @@ const EXAMINE_SYSTEM: &str = "You're looking at one source's actual verbatim tex
 
 const SCORE_SYSTEM: &str = "You're scoring which candidate cues are worth opening next in a \
     graph walk, given what's already been found. Return JSON only: {\"scores\": [{\"cue\": \
-    \"n002\", \"score\": 0.0}], \"taken\": [\"n002\"]}. score is 0.0-1.0; taken is the \
-    subset worth opening next, within the stated beam width.\n\n\
-    Each candidate is shown as `from --edge--> candidate: claim (N unvisited neighbors)`. The \
-    claim is what that cue says; the count is how many of its own neighbors this walk has not \
-    opened.\n\n\
+    \"n002\", \"score\": 0.0, \"why\": \"...\"}], \"taken\": [\"n002\"]}. score is \
+    0.0-1.0; taken is the subset worth opening next, within the stated beam width. why is one \
+    short sentence saying what that score turned on — required for every score, including the \
+    ones you take. Name the actual reason: redundant with a specific finding, off-task, a dead \
+    end, a route to something missing. \"seems relevant\" says nothing.\n\n\
+    Each candidate is shown as `from --edge--> candidate [kind/status]: claim (N unvisited \
+    neighbors)`. The claim is what that cue says. kind and status are what sort of thing it is \
+    and where it stands: an open-issue that is still `open` names something unresolved and \
+    usually carries what a notebook lacks, while an `observation` often restates a lesson \
+    already drawn from the incident next to it. A `fix` that is `active` is current practice; a \
+    `decision` that is `resolved` is settled history. The count is how many of that cue's own \
+    neighbors this walk has not opened.\n\n\
     A candidate is worth opening for either of two reasons, and you should score for both:\n\
     1. It would add a finding the notebook lacks.\n\
     2. It is a step toward findings the notebook lacks — a candidate whose own claim restates \
@@ -242,6 +276,11 @@ impl Judge for HttpJudge {
         struct ScoreEntryWire {
             cue: String,
             score: f32,
+            /// Defaulted rather than required: a judge that omits it should
+            /// still have its scores counted, since the reason is
+            /// diagnostic and the score is the decision.
+            #[serde(default)]
+            why: String,
         }
         #[derive(Deserialize)]
         struct Wire {
@@ -258,10 +297,12 @@ impl Judge for HttpJudge {
             .iter()
             .map(|c| {
                 format!(
-                    "  {} --{}--> {}: {} ({} unvisited neighbors)",
+                    "  {} --{}--> {} [{}/{}]: {} ({} unvisited neighbors)",
                     c.from,
                     c.via.label(),
                     c.cue,
+                    kind_label(c.kind),
+                    status_label(c.status),
                     crate::view::one_line_within(&c.claim, CLAIM_IN_LISTING),
                     c.unvisited,
                 )
@@ -287,6 +328,9 @@ impl Judge for HttpJudge {
                     from: c.from.clone(),
                     via: c.via,
                     score: s.score,
+                    // Collapsed to one line: this lands in a trace table and
+                    // a rendered notebook, both of which a newline breaks.
+                    why: crate::view::one_line_within(&s.why, WHY_IN_TRACE),
                 })
             })
             .collect();

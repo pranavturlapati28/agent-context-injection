@@ -103,6 +103,14 @@ pub enum TraceEvent {
     /// nothing else in the trace reveals that.
     Scored {
         round: usize,
+        /// How many candidates were put in front of the judge. Recorded
+        /// separately because `candidates` below holds only what the judge
+        /// scored *back*: a judge that answers about cues it wasn't shown
+        /// has its whole answer dropped on the way in, and the round then
+        /// looks identical to one that had nothing to offer. Those are
+        /// opposite failures.
+        #[serde(default)]
+        offered: usize,
         candidates: Vec<Candidate>,
         taken: Vec<String>,
     },

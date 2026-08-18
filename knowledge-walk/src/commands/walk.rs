@@ -638,6 +638,45 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
             taken.push(id.clone());
         }
 
+        // Scores naming cues that were never offered are dropped before
+        // they reach here (see HttpJudge::score_frontier), silently.
+        // Silently is the problem: a judge that answers about cues it saw
+        // earlier in the view rather than about the candidate listing
+        // loses its whole answer on the way in, and what arrives looks
+        // exactly like careful restraint.
+        let unscored = deduped.len().saturating_sub(scored.candidates.len());
+        if unscored > 0 {
+            nb.warn(format!(
+                "round {round}: judge returned no score for {unscored} of {} offered candidate(s)",
+                deduped.len()
+            ));
+        }
+
+        // Telling "weighed them and chose none" apart from "never engaged
+        // with the list". Both arrive as an empty `taken`, and reading the
+        // second as the first ends the walk at NoGain with live candidates
+        // still on the table — a walk that dies in round 1 holding an
+        // unopened frontier.
+        //
+        // Restraint means scoring the candidates and naming none. Scoring
+        // nothing that was offered, or naming only cues that weren't, is a
+        // non-answer, and the walk should not call its own frontier
+        // exhausted on the strength of one.
+        let judge_engaged = !scored.candidates.is_empty() && scored.taken.is_empty();
+        if taken.is_empty() && !judge_engaged && !deduped.is_empty() {
+            nb.warn(format!(
+                "round {round}: judge scored none of the {} offered candidate(s) — following the first {} in edge order rather than ending the walk on an unusable answer",
+                deduped.len(),
+                nb.budget.beam_width.min(deduped.len()),
+            ));
+            // No scores to rank by, so this is the walk a scorer-less
+            // breadth-first traversal would have made: take the frontier in
+            // the order the graph produced it. Deliberately not a retry —
+            // one bad answer is cheap, and a retry loop spends budget on a
+            // judge that may fail the same way twice.
+            taken = deduped.iter().take(nb.budget.beam_width).map(|c| c.cue.clone()).collect();
+        }
+
         let taken_set: HashSet<&str> = taken.iter().map(|s| s.as_str()).collect();
         for c in &scored.candidates {
             if !taken_set.contains(c.cue.as_str()) {
@@ -650,6 +689,7 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         }
         nb.record(TraceEvent::Scored {
             round,
+            offered: deduped.len(),
             candidates: scored.candidates.clone(),
             taken: taken.clone(),
         });
@@ -1850,7 +1890,29 @@ mod tests {
         });
         judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
         judge.push_done(DoneDecision { done: false, reason: None });
-        judge.push_score(ScoreDecision { candidates: vec![], taken: vec![] });
+        // Scores both, takes neither — genuine restraint, which ends the
+        // walk without tripping the unusable-answer fallback. Returning an
+        // empty candidate list here would now be read as a non-answer and
+        // the walk would carry on, which isn't what this test is about.
+        judge.push_score(ScoreDecision {
+            candidates: vec![
+                Candidate {
+                    cue: hub.clone(),
+                    from: anchor_cue.clone(),
+                    via: EdgeType::Related,
+                    score: 0.4,
+                    why: "already covered".to_string(),
+                },
+                Candidate {
+                    cue: leaf.clone(),
+                    from: anchor_cue.clone(),
+                    via: EdgeType::Related,
+                    score: 0.1,
+                    why: "dead end".to_string(),
+                },
+            ],
+            taken: vec![],
+        });
 
         let _ = walk(&root, "task".to_string(), budget(5), &judge, env(), false).await.unwrap();
 
@@ -1934,5 +1996,114 @@ mod tests {
             .collect();
         let loser = scored.iter().find(|c| c.cue == obs).expect("the observation was scored");
         assert_eq!(loser.why, "restates the lesson already filed under Q0");
+    }
+
+    #[tokio::test]
+    async fn a_scorer_naming_only_opened_cues_no_longer_collapses_the_frontier() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        // Two anchors with live neighbours behind them, as in the run that
+        // ended "scored 0 candidates, following none".
+        let n018 = add_cue(&mut k, "the cache incident");
+        let n007 = add_cue(&mut k, "the concurrency decision");
+        let behind_018 = add_cue(&mut k, "what the cache broke");
+        let behind_007 = add_cue(&mut k, "what the decision left open");
+        k.link(&n018, EdgeType::Related, &behind_018).unwrap();
+        k.link(&n007, EdgeType::Related, &behind_007).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n018), anchor(&n007)],
+            considered: 17,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+        // The observed failure: no scores at all, and `taken` naming the two
+        // anchors it had just seen opened rather than anything offered.
+        judge.push_score(ScoreDecision {
+            candidates: vec![],
+            taken: vec![n018.clone(), n007.clone()],
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let seen = Recorder::default();
+        let nb = walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &seen)
+            .await
+            .unwrap();
+
+        // The frontier was full; the answer was empty. The trace has to be
+        // able to say which.
+        assert!(
+            nb.trace.iter().any(|t| matches!(
+                &t.event,
+                TraceEvent::Scored { offered, candidates, .. }
+                    if *offered == 2 && candidates.is_empty()
+            )),
+            "the trace must distinguish a full frontier scored into nothing from an empty one"
+        );
+        for cue in [&behind_018, &behind_007] {
+            assert!(
+                nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue: c, .. } if c == cue)),
+                "{cue} was live and should have been followed anyway"
+            );
+        }
+        assert!(
+            !nb.trace.iter().any(|t| matches!(
+                &t.event,
+                TraceEvent::Done { reason: DoneReason::NoGain }
+            )),
+            "an unusable score is not grounds for calling the graph exhausted"
+        );
+        let warnings = seen.warnings.borrow();
+        assert!(warnings.iter().any(|w| w.contains("no score for 2 of 2")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("following the first")), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_judge_that_scores_them_and_takes_none_is_still_respected() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let n2 = add_cue(&mut k, "a dead end");
+        k.link(&n1, EdgeType::Related, &n2).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 2,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+        // Engaged with the listing and declined it. The fallback must not
+        // override that, or "nothing here is worth opening" becomes
+        // unsayable.
+        judge.push_score(ScoreDecision {
+            candidates: vec![Candidate {
+                cue: n2.clone(),
+                from: n1.clone(),
+                via: EdgeType::Related,
+                score: 0.05,
+                why: "dead end, and the notebook already has this".to_string(),
+            }],
+            taken: vec![],
+        });
+
+        let nb = walk(&root, "task".to_string(), budget(5), &judge, env(), false).await.unwrap();
+
+        assert!(
+            !nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue, .. } if cue == &n2)),
+            "a candidate the judge scored and declined should stay closed"
+        );
+        assert!(nb.trace.iter().any(|t| matches!(
+            &t.event,
+            TraceEvent::Done { reason: DoneReason::NoGain }
+        )));
     }
 }

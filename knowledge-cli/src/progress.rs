@@ -187,16 +187,34 @@ impl Lines {
                 vec![format!("    {} {}", style(format!("· {cue}")).dim(), style(one_line(why)).dim())]
             }
             TraceEvent::Skipped { .. } => Vec::new(),
-            TraceEvent::Scored { candidates, taken, .. } => vec![format!(
-                "    {}",
-                style(format!(
-                    "scored {} candidate{}, following {}",
-                    candidates.len(),
-                    if candidates.len() == 1 { "" } else { "s" },
-                    if taken.is_empty() { "none".to_string() } else { taken.join(", ") }
-                ))
-                .dim()
-            )],
+            TraceEvent::Scored { offered, candidates, taken, .. } => {
+                let following =
+                    if taken.is_empty() { "none".to_string() } else { taken.join(", ") };
+                // A judge that answers about cues it wasn't shown loses
+                // those scores on the way in, and the round then reads as a
+                // quiet one. It isn't — it's a frontier that went unjudged,
+                // so it gets a colour and the real denominator.
+                if candidates.len() < *offered {
+                    vec![format!(
+                        "    {}",
+                        style(format!(
+                            "scored only {} of {offered} offered — following {following}",
+                            candidates.len()
+                        ))
+                        .yellow()
+                    )]
+                } else {
+                    vec![format!(
+                        "    {}",
+                        style(format!(
+                            "scored {} candidate{}, following {following}",
+                            candidates.len(),
+                            if candidates.len() == 1 { "" } else { "s" },
+                        ))
+                        .dim()
+                    )]
+                }
+            }
             TraceEvent::Done { reason } => {
                 let (mark, text) = match reason {
                     DoneReason::Answered => (style("✓").green(), "answered"),
@@ -379,6 +397,7 @@ mod tests {
         let l = lines();
         let out = l.for_event(&TraceEvent::Scored {
             round: 1,
+            offered: 2,
             candidates: vec![
                 Candidate {
                     cue: "n018".to_string(),
@@ -403,10 +422,27 @@ mod tests {
         // A round that follows nothing says so rather than trailing off.
         let none = l.for_event(&TraceEvent::Scored {
             round: 2,
+            offered: 0,
             candidates: vec![],
             taken: vec![],
         });
         assert!(none[0].contains("following none"), "{none:?}");
+    }
+
+    #[test]
+    fn a_frontier_that_went_unjudged_is_not_shown_as_a_quiet_round() {
+        let l = lines();
+        // Two candidates offered, none scored — the judge answered about
+        // something else. "scored 0 candidates" reads identically to a
+        // round that had nothing to offer, which is the opposite problem
+        // and the one that hid this for five runs.
+        let out = l.for_event(&TraceEvent::Scored {
+            round: 1,
+            offered: 2,
+            candidates: vec![],
+            taken: vec![],
+        });
+        assert!(out[0].contains("only 0 of 2 offered"), "{out:?}");
     }
 
     #[test]

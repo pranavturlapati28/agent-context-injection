@@ -546,12 +546,32 @@ fn render_scoring(trace: &[TracedEvent]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
 
     for te in trace {
-        let TraceEvent::Scored { round, candidates, taken } = &te.event else { continue };
-        if candidates.is_empty() {
+        let TraceEvent::Scored { round, offered, candidates, taken } = &te.event else {
+            continue;
+        };
+        if candidates.is_empty() && *offered == 0 {
             continue;
         }
         out.push(format!("### Round {round}"));
         out.push(String::new());
+        // The case this section used to skip, and the one most worth
+        // reading: candidates were shown and the judge scored none of
+        // them, so there is no reason to print against any of them. Saying
+        // so beats the section quietly disappearing.
+        if candidates.is_empty() {
+            out.push(format!(
+                "*{offered} offered, none scored — the judge's answer named no candidate it was shown*"
+            ));
+            out.push(String::new());
+            continue;
+        }
+        if candidates.len() < *offered {
+            out.push(format!(
+                "*{} of {offered} offered were scored; the rest went unjudged*",
+                candidates.len()
+            ));
+            out.push(String::new());
+        }
         for c in candidates {
             let followed = taken.contains(&c.cue);
             // The candidate is written the way the scorer was shown it —
@@ -600,7 +620,7 @@ fn render_trace(trace: &[TracedEvent]) -> Vec<String> {
     let scored: Vec<String> = trace
         .iter()
         .filter_map(|te| match &te.event {
-            TraceEvent::Scored { round, candidates, taken } => {
+            TraceEvent::Scored { round, offered, candidates, taken } => {
                 // Scores only. Every round's candidates share one table
                 // cell here, so the reasons would arrive as a single
                 // unreadable line — they get their own section instead
@@ -613,7 +633,14 @@ fn render_trace(trace: &[TracedEvent]) -> Vec<String> {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                Some(format!("r{round} {cands}"))
+                // Otherwise a round the judge never engaged with renders as
+                // a bare "r1" — the same as a round with no candidates.
+                let note = if candidates.len() < *offered {
+                    format!("[{} of {offered} offered scored]", candidates.len())
+                } else {
+                    String::new()
+                };
+                Some(format!("r{round} {cands}{note}").trim().to_string())
             }
             _ => None,
         })
@@ -990,6 +1017,7 @@ mod tests {
         );
         nb.record(TraceEvent::Scored {
             round: 1,
+            offered: 2,
             candidates: vec![
                 Candidate {
                     cue: "n019".to_string(),
@@ -1028,6 +1056,32 @@ mod tests {
         // The trace table keeps the compact form; the reasons live here.
         let row = out.lines().find(|l| l.contains("**scored**")).expect("trace row");
         assert!(!row.contains("restates the lesson"), "the table cell stays short: {row}");
+    }
+
+    #[test]
+    fn a_round_the_judge_never_engaged_with_says_so_rather_than_vanishing() {
+        use crate::notebook::{Budget, Env, Question};
+
+        let mut nb = Notebook::new(
+            "why are click counts lower than expected".to_string(),
+            vec![Question { text: "q".to_string(), answered: false }],
+            Env {
+                model: "m".to_string(),
+                prompt_version: "v5-reachability".to_string(),
+                store_cue_count: 17,
+                store_index_hash: "h".to_string(),
+            },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2 },
+        );
+        // Two candidates offered, none scored — the reported failure. This
+        // round used to render as nothing at all, so the one round worth
+        // explaining was the one the section dropped.
+        nb.record(TraceEvent::Scored { round: 1, offered: 2, candidates: vec![], taken: vec![] });
+
+        let out = notebook(&nb, &HashMap::new());
+        assert!(out.contains("## Scoring"), "{out}");
+        assert!(out.contains("2 offered, none scored"), "{out}");
+        assert!(out.contains("named no candidate it was shown"), "{out}");
     }
 
     #[test]

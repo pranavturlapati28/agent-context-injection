@@ -368,6 +368,13 @@ pub struct WalkArgs {
     #[arg(long, default_value_t = 6)]
     pub max_rounds: usize,
 
+    /// Rounds to run before the agent is asked whether it's finished.
+    /// Stopping after two opens on a store of any size is almost never
+    /// right, and the agent saying "done" on round one is the cheapest way
+    /// for that to happen. Costs a few extra opens on simple questions.
+    #[arg(long, default_value_t = 2)]
+    pub min_rounds: usize,
+
     #[arg(long, default_value_t = 4)]
     pub beam_width: usize,
 

@@ -45,6 +45,15 @@ pub struct Budget {
     pub beam_width: usize,
     pub max_opens: usize,
     pub max_descents: usize,
+    /// Rounds to run before `check_done` is asked anything at all.
+    ///
+    /// A walk that stops after two opens on a store of thirty cues has
+    /// almost certainly stopped too early, and the judge saying "done" on
+    /// round 1 is the single cheapest way for that to happen. Holding the
+    /// question back costs a few extra opens on genuinely simple tasks and
+    /// removes the whole failure mode on the rest.
+    #[serde(default)]
+    pub min_rounds: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -60,6 +69,16 @@ pub struct Spent {
 pub struct Question {
     pub text: String,
     pub answered: bool,
+    /// This is the question asking where things stand now — what was done,
+    /// what is still open, what constraints were left behind. Exactly one
+    /// of a plan's questions should carry it (see `PLAN_SYSTEM`).
+    ///
+    /// Marked rather than inferred from the text because `walk()` uses it
+    /// to check the *provenance* of the findings filed against it: "what
+    /// was done about it" cannot be answered by a cue that predates the
+    /// doing, and that is checkable from `Cue::kind` without reading a word.
+    #[serde(default)]
+    pub current_state: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +159,15 @@ pub enum TraceEvent {
     },
     Done {
         reason: DoneReason,
+    },
+    /// The judge said the walk was finished and `walk()` overruled it. The
+    /// judge's verdict is a reading of the findings; this records the cases
+    /// where the *shape* of those findings contradicts it — a decision made
+    /// from structure, not from re-reading the text, and worth separating
+    /// in the trace for exactly that reason.
+    HeldOpen {
+        question_idx: usize,
+        why: String,
     },
 }
 
@@ -322,12 +350,12 @@ mod tests {
     }
 
     fn budget() -> Budget {
-        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2 }
+        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0 }
     }
 
     fn nb(questions: usize) -> Notebook {
         let questions =
-            (0..questions).map(|i| Question { text: format!("q{i}"), answered: false }).collect();
+            (0..questions).map(|i| Question { text: format!("q{i}"), answered: false, current_state: false }).collect();
         Notebook::new("task".to_string(), questions, env(), budget())
     }
 

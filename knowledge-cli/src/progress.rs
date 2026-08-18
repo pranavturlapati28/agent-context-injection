@@ -215,6 +215,11 @@ impl Lines {
                     )]
                 }
             }
+            TraceEvent::HeldOpen { question_idx, why } => vec![format!(
+                "  {} {}",
+                style(format!("! Q{question_idx} held open")).yellow(),
+                style(one_line(why)).dim()
+            )],
             TraceEvent::Done { reason } => {
                 let (mark, text) = match reason {
                     DoneReason::Answered => (style("✓").green(), "answered"),
@@ -284,14 +289,14 @@ mod tests {
     fn notebook() -> Notebook {
         let mut nb = Notebook::new(
             "task".to_string(),
-            vec![Question { text: "q0".to_string(), answered: false }],
+            vec![Question { text: "q0".to_string(), answered: false, current_state: false }],
             Env {
                 model: "test".to_string(),
                 prompt_version: "v2".to_string(),
                 store_cue_count: 3,
                 store_index_hash: "hash".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 10 },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 10, min_rounds: 0 },
         );
         nb.spent = Spent { rounds: 2, opens: 4, descents: 2, llm_calls: 0, tokens: 0 };
         nb
@@ -467,14 +472,14 @@ mod tests {
     fn the_plan_lists_the_questions_it_settled_on() {
         let l = lines();
         let out = l.for_plan(&[
-            Question { text: "what changed?".to_string(), answered: false },
-            Question { text: "who noticed?".to_string(), answered: false },
+            Question { text: "what changed?".to_string(), answered: false, current_state: false },
+            Question { text: "who noticed?".to_string(), answered: false, current_state: false },
         ]);
         assert!(out[0].contains("2 questions"), "{out:?}");
         assert!(out[1].contains("Q0. what changed?"), "{out:?}");
         assert!(out[2].contains("Q1. who noticed?"), "{out:?}");
 
-        let one = l.for_plan(&[Question { text: "only".to_string(), answered: false }]);
+        let one = l.for_plan(&[Question { text: "only".to_string(), answered: false, current_state: false }]);
         assert!(one[0].contains("1 question") && !one[0].contains("questions"), "{one:?}");
     }
 }

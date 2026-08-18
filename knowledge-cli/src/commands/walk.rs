@@ -35,13 +35,16 @@ use crate::progress::WalkProgress;
 ///   labelled (v5 opened with the cue it was reached from, and the judge
 ///   returned that one), and the planner must ask one question about
 ///   current state so a walk doesn't stop at the diagnosis.
+/// * v7-reachability — the planner marks its current-state question so
+///   walk() can check the provenance of what answers it, and extract is
+///   told that scope caveats and non-answers are not findings.
 ///
 /// That last one is named rather than numbered on purpose. The
 /// `score-prompt-v4` branch forked from v3 and has its own v4..v6 meaning
 /// entirely different things, so a trace tagged plain "v4" would not say
 /// which of the two experiments produced it — which is the whole reason
 /// `Env` carries this field.
-const PROMPT_VERSION: &str = "v6-reachability";
+const PROMPT_VERSION: &str = "v7-reachability";
 
 const EDGE_TYPES: [EdgeType; 9] = [
     EdgeType::Supersedes,
@@ -83,6 +86,7 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
         store_index_hash,
     };
     let budget = Budget {
+        min_rounds: args.min_rounds.min(args.max_rounds),
         max_rounds: args.max_rounds,
         beam_width: args.beam_width,
         max_opens: args.max_opens,

@@ -649,6 +649,17 @@ fn render_trace(trace: &[TracedEvent]) -> Vec<String> {
         rows.push(("scored", scored.join(" | ")));
     }
 
+    let held: Vec<String> = trace
+        .iter()
+        .filter_map(|te| match &te.event {
+            TraceEvent::HeldOpen { question_idx, why } => Some(format!("Q{question_idx}: {why}")),
+            _ => None,
+        })
+        .collect();
+    if !held.is_empty() {
+        rows.push(("held open", held.join("; ")));
+    }
+
     let opened: Vec<String> = trace
         .iter()
         .filter_map(|te| match &te.event {
@@ -1006,14 +1017,14 @@ mod tests {
 
         let mut nb = Notebook::new(
             "why did the redirect break things".to_string(),
-            vec![Question { text: "what changed?".to_string(), answered: false }],
+            vec![Question { text: "what changed?".to_string(), answered: false, current_state: false }],
             Env {
                 model: "test".to_string(),
                 prompt_version: "v5-reachability".to_string(),
                 store_cue_count: 3,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2 },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0 },
         );
         nb.record(TraceEvent::Scored {
             round: 1,
@@ -1064,14 +1075,14 @@ mod tests {
 
         let mut nb = Notebook::new(
             "why are click counts lower than expected".to_string(),
-            vec![Question { text: "q".to_string(), answered: false }],
+            vec![Question { text: "q".to_string(), answered: false, current_state: false }],
             Env {
                 model: "m".to_string(),
                 prompt_version: "v5-reachability".to_string(),
                 store_cue_count: 17,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2 },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0 },
         );
         // Two candidates offered, none scored — the reported failure. This
         // round used to render as nothing at all, so the one round worth
@@ -1097,7 +1108,7 @@ mod tests {
                 store_cue_count: 0,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0 },
+            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0, min_rounds: 0 },
         );
         assert!(!notebook(&nb, &HashMap::new()).contains("## Scoring"));
     }

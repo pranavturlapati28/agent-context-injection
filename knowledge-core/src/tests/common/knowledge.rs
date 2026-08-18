@@ -859,7 +859,7 @@ fn test_env() -> Env {
 }
 
 fn test_budget() -> Budget {
-    Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2 }
+    Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0 }
 }
 
 #[test]
@@ -868,7 +868,7 @@ fn trace_round_trips() {
     let root = dir.path().to_path_buf();
     let knowledge = Knowledge::init(&root, Actor::Cli).expect("init should succeed");
 
-    let questions = vec![Question { text: "why?".to_string(), answered: false }];
+    let questions = vec![Question { text: "why?".to_string(), answered: false, current_state: false }];
     let nb = Notebook::new("investigate latency".to_string(), questions, test_env(), test_budget());
     let walk_id = nb.walk_id.clone();
 

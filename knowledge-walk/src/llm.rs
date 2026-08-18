@@ -83,7 +83,8 @@ fn status_label(s: knowledge_core::cue::Status) -> &'static str {
 }
 
 const PLAN_SYSTEM: &str = "You break a research task into the specific, checkable questions \
-    a graph walk should try to answer. Return JSON only: {\"questions\": [\"...\", \"...\"]}. \
+    a graph walk should try to answer. Return JSON only: {\"questions\": [{\"text\": \"...\", \
+    \"current_state\": false}]}. \
     2 to 4 questions. THE TASK IS THE ONLY SOURCE OF SUBJECT MATTER. Every question must be one \
     the task itself demands an answer to — if you can't point at the words in the task that make \
     a question necessary, don't ask it. You are also shown a sample of the store the walk will \
@@ -99,7 +100,8 @@ const PLAN_SYSTEM: &str = "You break a research task into the specific, checkabl
     something was measured or why it happened stops at the diagnosis and never reaches the \
     outcome — it will return an explanation of a problem that was fixed a year ago with no \
     indication that it was. The other questions may investigate; one must land on where things \
-    stand now.";
+    stand now. Mark that one by returning it with \"current_state\": true; every other \
+    question is returned the same way with false. Exactly one question carries the true.";
 
 const ANCHOR_SYSTEM: &str = "You pick starting points for a graph walk from a listing of \
     available cues. Return JSON only: {\"anchors\": [{\"cue\": \"n001\", \"question_idx\": 0, \
@@ -126,7 +128,17 @@ const EXTRACT_SYSTEM: &str = "You're reading one cue's full context during a gra
     three lists may be empty. The view you're given lists what's already been found under each \
     question — do NOT return an entry whose substance already appears there for that same \
     question, however differently you'd word it. Restating a known finding costs budget and \
-    adds nothing; prefer entries that fill a question showing 'nothing yet'.";
+    adds nothing; prefer entries that fill a question showing 'nothing yet'.\n\n\
+    Two things that look like findings and are not. First, non-answers: do NOT return an entry \
+    whose text says this cue doesn't establish, doesn't show, doesn't mention or doesn't \
+    address what a question asks. An entry is something the cue establishes, never a report \
+    that it establishes nothing. Second, scope caveats: an entry whose substance is a \
+    limitation on the evidence rather than something the evidence shows is not a finding. \
+    \"this was only tested on one client\", \"the measurement covers a single day\", \"this \
+    may not generalise\" — these describe the reach of a finding, not a fact about the \
+    subject. If a cue's scope genuinely undercuts a claim, that changes whether you keep the \
+    claim; it is not something to file beside it. When a cue has nothing to say about a \
+    question, return no entry for it — an empty entries list is a correct and useful answer.";
 
 const EXAMINE_SYSTEM: &str = "You're looking at one source's actual verbatim text, because a \
     walk flagged it as worth reading closely rather than trusting the paraphrase alone. \
@@ -172,8 +184,23 @@ const DONE_SYSTEM: &str = "You decide whether a graph walk should stop. Return J
 impl Judge for HttpJudge {
     async fn plan(&self, task: &str, store_sample: &str) -> Result<Vec<Question>, JudgeError> {
         #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum QuestionWire {
+            /// The shape the prompt asks for.
+            Tagged {
+                text: String,
+                #[serde(default)]
+                current_state: bool,
+            },
+            /// A bare string, which is what a model that ignored the object
+            /// form returns. Accepted so a plan still lands: the marker is
+            /// simply absent and walk()'s provenance check has nothing to
+            /// attach to, rather than the walk failing on a formatting slip.
+            Bare(String),
+        }
+        #[derive(Deserialize)]
         struct Wire {
-            questions: Vec<String>,
+            questions: Vec<QuestionWire>,
         }
         // The framing is repeated here, next to the sample itself, rather
         // than left to the system prompt alone: a block of real claims sitting
@@ -186,7 +213,18 @@ impl Judge for HttpJudge {
              it unless the TASK above demands that question.\n\n{store_sample}"
         );
         let wire: Wire = self.client.complete_json(PLAN_SYSTEM, &user).await?;
-        Ok(wire.questions.into_iter().map(|text| Question { text, answered: false }).collect())
+        Ok(wire
+            .questions
+            .into_iter()
+            .map(|q| match q {
+                QuestionWire::Tagged { text, current_state } => {
+                    Question { text, answered: false, current_state }
+                }
+                QuestionWire::Bare(text) => {
+                    Question { text, answered: false, current_state: false }
+                }
+            })
+            .collect())
     }
 
     async fn select_anchors(

@@ -3,14 +3,14 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 use chrono::Utc;
-use knowledge_core::cue::Status;
+use knowledge_core::cue::{Kind, Status};
 use knowledge_core::notebook::{Budget, Env};
 use knowledge_core::render::{self, CueIndexOptions};
 use knowledge_core::{
     Actor, DoneReason, EdgeType, Entry, Knowledge, Notebook, Origin, SkipStage, TraceEvent,
 };
 
-use crate::judge::{FrontierCandidate, Judge};
+use crate::judge::{DoneDecision, FrontierCandidate, Judge};
 use crate::observer::{Phase, WalkObserver};
 use crate::view::summary;
 
@@ -100,6 +100,58 @@ fn retain_noting<O: WalkObserver>(
     let before = entries.len();
     entries.retain(keep);
     journal.note_dropped(cue_id, before - entries.len(), reason);
+}
+
+/// Kinds that can carry an outcome. A current-state question — what was
+/// done, what is still open, what constraints were left — can only be
+/// answered by a cue of one of these: a `Fix` is what was done, an
+/// `OpenIssue` is what wasn't, a `Decision` is what was settled, an
+/// `Invariant` is what must hold now. An `Incident` or an `Observation`
+/// describes what happened, which is the diagnosis, not the outcome.
+const OUTCOME_KINDS: [Kind; 4] = [Kind::Fix, Kind::OpenIssue, Kind::Decision, Kind::Invariant];
+
+/// A current-state question whose findings cannot answer it, by provenance
+/// alone. Returns its index and the reason.
+///
+/// This is deliberately structural. `check_done` reads the findings and
+/// judges whether they settle the question, which is exactly the judgment a
+/// model makes badly when every finding is fluent and on-topic. "What was
+/// done about it" cannot be answered by a cue that predates the doing, and
+/// that holds regardless of how the finding is worded — so it is checked
+/// here from `Cue::kind`, without reading a word of the text.
+fn unanswerable_current_state(
+    nb: &Notebook,
+    by_id: &HashMap<&str, &knowledge_core::Cue>,
+) -> Option<(usize, String)> {
+    let (idx, _) = nb.questions.iter().enumerate().find(|(_, q)| q.current_state)?;
+
+    let mut kinds_seen: Vec<Kind> = Vec::new();
+    for e in nb.entries.iter().filter(|e| e.question_idx == idx) {
+        if let Some(cue) = by_id.get(e.cue_id.as_str()) {
+            if OUTCOME_KINDS.contains(&cue.kind) {
+                return None;
+            }
+            if !kinds_seen.contains(&cue.kind) {
+                kinds_seen.push(cue.kind);
+            }
+        }
+    }
+
+    let seen = if kinds_seen.is_empty() {
+        "nothing has been filed against it".to_string()
+    } else {
+        format!(
+            "everything filed against it comes from {}",
+            kinds_seen.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>().join("/")
+        )
+    };
+    Some((
+        idx,
+        format!(
+            "asks what the current state is, but {seen} — no fix, open-issue, decision or \
+             invariant cue has been opened, and none of those is what a diagnosis can supply"
+        ),
+    ))
 }
 
 /// How many of `id`'s neighbours the walk hasn't opened yet — the
@@ -564,15 +616,35 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         // that legitimately finishes on its last allowed round is recorded
         // as Answered/NoGain — not misattributed to Budget just because
         // there happened to be no rounds left to confirm it further.
-        let done = {
+        // Below the floor the judge isn't asked at all — which also saves
+        // the call. A walk that stops after two opens on a store of thirty
+        // cues has almost certainly stopped too early, and "done" on round
+        // one is the cheapest way for that to happen.
+        let done = if nb.spent.rounds < nb.budget.min_rounds {
+            DoneDecision { done: false, reason: None }
+        } else {
             observer.phase_start(&Phase::CheckingDone);
             let verdict = judge.check_done(&summary(&nb)).await;
             observer.phase_done(&Phase::CheckingDone);
             verdict?
         };
         if done.done {
-            nb.record(TraceEvent::Done { reason: done.reason.unwrap_or(DoneReason::Answered) });
-            break;
+            // One structural veto over the judge's verdict — see
+            // `unanswerable_current_state`. Bounded by the budget below, so
+            // a store that genuinely holds no outcome cue runs out rather
+            // than looping.
+            match unanswerable_current_state(&nb, &by_id) {
+                Some((question_idx, why)) => {
+                    nb.warn(format!("judge said done; holding open — Q{question_idx} {why}"));
+                    nb.record(TraceEvent::HeldOpen { question_idx, why });
+                }
+                None => {
+                    nb.record(TraceEvent::Done {
+                        reason: done.reason.unwrap_or(DoneReason::Answered),
+                    });
+                    break;
+                }
+            }
         }
         if nb.spent.rounds >= nb.budget.max_rounds {
             nb.record(TraceEvent::Done { reason: DoneReason::Budget });
@@ -763,7 +835,7 @@ mod tests {
     }
 
     fn budget(max_rounds: usize) -> Budget {
-        Budget { max_rounds, beam_width: 2, max_opens: 10, max_descents: 5 }
+        Budget { max_rounds, beam_width: 2, max_opens: 10, max_descents: 5, min_rounds: 0 }
     }
 
     fn env() -> Env {
@@ -855,7 +927,7 @@ mod tests {
         let n1 = add_cue(&mut k, "root claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -889,7 +961,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &n2).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -922,7 +994,7 @@ mod tests {
         k.link(&n2, EdgeType::Related, &n3).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1007,7 +1079,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &n3).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1050,7 +1122,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &n3).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1099,7 +1171,7 @@ mod tests {
         let n1 = add_cue(&mut k, "root claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1), anchor("n099")],
             considered: 2,
@@ -1128,7 +1200,7 @@ mod tests {
         let n1 = add_cue(&mut k, "root claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1155,7 +1227,7 @@ mod tests {
         let n2 = add_cue(&mut k, "second claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1185,7 +1257,7 @@ mod tests {
         let n1 = add_cue(&mut k, "root claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1220,7 +1292,7 @@ mod tests {
         let n1 = add_cue_with_source(&mut k, "root claim", "the pool size was hardcoded to 20");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1255,7 +1327,7 @@ mod tests {
         let n1 = add_cue_with_source(&mut k, "root claim", "the pool size was hardcoded to 20");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1286,7 +1358,7 @@ mod tests {
         let n1 = add_cue(&mut k, "root claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1321,7 +1393,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &old).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1404,7 +1476,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &old_id).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1456,7 +1528,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &n2).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1521,8 +1593,8 @@ mod tests {
 
         let mut judge = MockJudge::new();
         judge.push_plan(vec![
-            Question { text: "q0".to_string(), answered: false },
-            Question { text: "q1".to_string(), answered: false },
+            Question { text: "q0".to_string(), answered: false, current_state: false },
+            Question { text: "q1".to_string(), answered: false, current_state: false },
         ]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
@@ -1563,7 +1635,7 @@ mod tests {
         k.link(&hub, EdgeType::Related, &via_hub).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1657,8 +1729,8 @@ mod tests {
 
         let mut judge = MockJudge::new();
         judge.push_plan(vec![
-            Question { text: "q0".to_string(), answered: false },
-            Question { text: "q1".to_string(), answered: false },
+            Question { text: "q0".to_string(), answered: false, current_state: false },
+            Question { text: "q1".to_string(), answered: false, current_state: false },
         ]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
@@ -1728,7 +1800,7 @@ mod tests {
         let n1 = add_cue(&mut k, "root claim");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 1,
@@ -1759,7 +1831,7 @@ mod tests {
         let topical = add_cue(&mut k, "looks related, serves nothing");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![
                 anchor(&n1),
@@ -1799,7 +1871,7 @@ mod tests {
         let misnumbered = add_cue(&mut k, "serves a question that doesn't exist");
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![
                 anchor(&n1),
@@ -1842,7 +1914,7 @@ mod tests {
             (0..4).map(|i| add_cue(&mut k, &format!("claim {i}"))).collect();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: cues.iter().map(|c| anchor(c)).collect(),
             considered: 4,
@@ -1882,7 +1954,7 @@ mod tests {
         }
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&anchor_cue)],
             considered: 6,
@@ -1942,7 +2014,7 @@ mod tests {
         k.link(&incident, EdgeType::Related, &obs).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&incident)],
             considered: 3,
@@ -2012,7 +2084,7 @@ mod tests {
         k.link(&n007, EdgeType::Related, &behind_007).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n018), anchor(&n007)],
             considered: 17,
@@ -2073,7 +2145,7 @@ mod tests {
         k.link(&n1, EdgeType::Related, &n2).unwrap();
 
         let mut judge = MockJudge::new();
-        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false }]);
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
         judge.push_anchors(AnchorDecision {
             picks: vec![anchor(&n1)],
             considered: 2,
@@ -2105,5 +2177,141 @@ mod tests {
             &t.event,
             TraceEvent::Done { reason: DoneReason::NoGain }
         )));
+    }
+
+    fn current_state_question(text: &str) -> Question {
+        Question { text: text.to_string(), answered: false, current_state: true }
+    }
+
+    #[tokio::test]
+    async fn a_current_state_question_answered_only_by_a_diagnosis_holds_the_walk_open() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let observation = add_kinded_cue(&mut k, "clicks were undercounted", Kind::Observation, Status::Open);
+        let fix = add_kinded_cue(&mut k, "counting moved to an atomic update", Kind::Fix, Status::Resolved);
+        k.link(&observation, EdgeType::ResolvedBy, &fix).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![current_state_question("what was done about it?")]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&observation)],
+            considered: 2,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision {
+            entries: vec![entry(0, &observation, "clicks were undercounted in the tested run")],
+            descend: vec![],
+            missing_edges: vec![],
+        });
+        // The judge is satisfied by the diagnosis alone. It shouldn't be:
+        // an observation cannot say what was done about the thing observed.
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+        judge.push_score(ScoreDecision {
+            candidates: vec![Candidate {
+                cue: fix.clone(),
+                from: observation.clone(),
+                via: EdgeType::ResolvedBy,
+                score: 0.9,
+                why: "the fix itself".to_string(),
+            }],
+            taken: vec![fix.clone()],
+        });
+        judge.push_extract(ExtractDecision {
+            entries: vec![entry(0, &fix, "the increment is now a single atomic update")],
+            descend: vec![],
+            missing_edges: vec![],
+        });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let mut b = budget(5);
+        b.min_rounds = 0;
+        let nb = walk(&root, "task".to_string(), b, &judge, env(), false).await.unwrap();
+
+        assert!(
+            nb.trace.iter().any(|t| matches!(
+                &t.event,
+                TraceEvent::HeldOpen { question_idx: 0, why } if why.contains("current state")
+            )),
+            "the first `done` should have been overruled on provenance"
+        );
+        assert!(
+            nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue, .. } if cue == &fix)),
+            "and the walk should have gone on to open the cue that can answer it"
+        );
+        // Second `done` stands: a Fix entry is now filed against it.
+        assert!(nb.trace.iter().any(|t| matches!(
+            t.event,
+            TraceEvent::Done { reason: DoneReason::Answered }
+        )));
+    }
+
+    #[tokio::test]
+    async fn an_outcome_backed_current_state_question_is_not_held_open() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let fix = add_kinded_cue(&mut k, "counting moved to an atomic update", Kind::Fix, Status::Resolved);
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![current_state_question("what was done about it?")]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&fix)],
+            considered: 1,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision {
+            entries: vec![entry(0, &fix, "the increment is now a single atomic update")],
+            descend: vec![],
+            missing_edges: vec![],
+        });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let mut b = budget(5);
+        b.min_rounds = 0;
+        let nb = walk(&root, "task".to_string(), b, &judge, env(), false).await.unwrap();
+
+        assert!(!nb.trace.iter().any(|t| matches!(t.event, TraceEvent::HeldOpen { .. })));
+        assert!(nb.trace.iter().any(|t| matches!(
+            t.event,
+            TraceEvent::Done { reason: DoneReason::Answered }
+        )));
+    }
+
+    #[tokio::test]
+    async fn check_done_is_not_asked_below_the_min_rounds_floor() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let n2 = add_cue(&mut k, "second claim");
+        k.link(&n1, EdgeType::Related, &n2).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 2,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        // No check_done scripted for round 1. If walk() asked, MockJudge
+        // would panic on the empty queue — that's the assertion.
+        judge.push_score(ScoreDecision {
+            candidates: vec![Candidate {
+                cue: n2.clone(),
+                from: n1.clone(),
+                via: EdgeType::Related,
+                score: 0.9,
+                why: "unopened".to_string(),
+            }],
+            taken: vec![n2.clone()],
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let mut b = budget(5);
+        b.min_rounds = 2;
+        let nb = walk(&root, "task".to_string(), b, &judge, env(), false).await.unwrap();
+
+        assert_eq!(nb.spent.rounds, 2, "round 1 cannot end the walk");
+        assert!(nb.trace.iter().any(|t| matches!(&t.event, TraceEvent::Opened { cue, .. } if cue == &n2)));
     }
 }

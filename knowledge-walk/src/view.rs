@@ -95,7 +95,7 @@ mod tests {
     }
 
     fn budget() -> Budget {
-        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2 }
+        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0 }
     }
 
     fn entry(question_idx: usize, cue_id: &str, text: &str, stale: bool) -> knowledge_core::Entry {
@@ -113,8 +113,8 @@ mod tests {
         let nb = Notebook::new(
             "why is latency up".to_string(),
             vec![
-                Question { text: "what changed?".to_string(), answered: false },
-                Question { text: "what's in the path?".to_string(), answered: true },
+                Question { text: "what changed?".to_string(), answered: false, current_state: false },
+                Question { text: "what's in the path?".to_string(), answered: true, current_state: false },
             ],
             env(),
             budget(),
@@ -132,7 +132,7 @@ mod tests {
         // the walk hasn't found everything.
         let nb = Notebook::new(
             "task".to_string(),
-            vec![Question { text: "were clicks filtered?".to_string(), answered: false }],
+            vec![Question { text: "were clicks filtered?".to_string(), answered: false, current_state: false }],
             env(),
             budget(),
         );
@@ -145,8 +145,8 @@ mod tests {
         let mut nb = Notebook::new(
             "task".to_string(),
             vec![
-                Question { text: "q0".to_string(), answered: false },
-                Question { text: "q1".to_string(), answered: false },
+                Question { text: "q0".to_string(), answered: false, current_state: false },
+                Question { text: "q1".to_string(), answered: false, current_state: false },
             ],
             env(),
             budget(),
@@ -176,7 +176,7 @@ mod tests {
                     the migration shipped and it fell over under real traffic within the hour";
         let mut nb = Notebook::new(
             "task".to_string(),
-            vec![Question { text: "q".to_string(), answered: false }],
+            vec![Question { text: "q".to_string(), answered: false, current_state: false }],
             env(),
             budget(),
         );

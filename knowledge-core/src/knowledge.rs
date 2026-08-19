@@ -467,9 +467,15 @@ impl Knowledge {
 
     /// Persists a finished (or in-progress) walk, keyed by its own
     /// self-assigned `walk_id`.
+    ///
+    /// `traces/` is created if it isn't there. `init` makes it, but a store
+    /// created before a directory existed doesn't have it, and the cost of
+    /// being wrong about that is a walk's worth of LLM calls discarded at
+    /// the moment it tries to save.
     pub fn save_trace(&self, nb: &Notebook) -> io::Result<()> {
         let contents = serde_json::to_string_pretty(nb)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::create_dir_all(self.root.join("traces"))?;
         fs::write(self.trace_path(&nb.walk_id), contents)?;
         self.log(Mutation::save_trace(nb));
         Ok(())
@@ -483,7 +489,13 @@ impl Knowledge {
     /// Every saved trace (scans `traces/`; non-.json entries are skipped).
     pub fn list_traces(&self) -> io::Result<Vec<Notebook>> {
         let mut traces = Vec::new();
-        for entry in fs::read_dir(self.root.join("traces"))? {
+        let dir = self.root.join("traces");
+        // A store that has never been walked has no traces, which is an
+        // answer rather than a failure.
+        if !dir.exists() {
+            return Ok(traces);
+        }
+        for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;

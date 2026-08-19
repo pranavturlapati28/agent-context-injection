@@ -1,11 +1,14 @@
 use knowledge_agent::LlmClient;
-use knowledge_core::notebook::{Budget, Candidate, DoneReason, Entry, Question};
-use knowledge_core::{Origin, ProviderConfig};
+use knowledge_core::notebook::{Budget, DoneReason, Entry, Env, Question};
+use knowledge_core::render::{self, CueIndexOptions};
+use knowledge_core::{Cue, Origin, ProviderConfig};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::judge::{
-    AnchorDecision, AnchorPick, DescendTrigger, DoneDecision, ExamineDecision, ExaminedFinding,
-    ExtractDecision, FrontierCandidate, Judge, JudgeError, MissingEdgeNote, ScoreDecision,
+    AnchorDecision, AnchorPick, CandidateAssessment, DescendTrigger, DoneDecision, ExamineDecision,
+    ExaminedFinding, ExtractDecision, FrontierCandidate, Judge, JudgeError, MissingEdgeNote,
+    ScoreDecision,
 };
 
 pub struct HttpJudge {
@@ -15,6 +18,14 @@ pub struct HttpJudge {
 impl HttpJudge {
     pub fn new(cfg: &ProviderConfig) -> Result<Self, JudgeError> {
         Ok(Self { client: LlmClient::new(cfg)? })
+    }
+
+    /// Routes the client's retry notices — "rate limited, waiting 20s" —
+    /// somewhere that won't collide with a progress display redrawing its
+    /// pinned lines. See `LlmClient::with_notices`.
+    pub fn with_notices(mut self, sink: knowledge_agent::NoticeSink) -> Self {
+        self.client = self.client.with_notices(sink);
+        self
     }
 }
 
@@ -82,6 +93,77 @@ fn status_label(s: knowledge_core::cue::Status) -> &'static str {
     }
 }
 
+/// Bumped whenever a judge prompt changes shape.
+///
+/// Lives here, beside the prompts it versions, rather than at the CLI that
+/// used to own it. Two callers now stamp it into `Env` — `knowledge walk`
+/// and the eval target in `crate::eval` — and a second copy of the string
+/// would mean an eval run tagging its traces with a version that no longer
+/// described the prompts they were produced by, which is the one thing
+/// this constant exists to prevent. Traces carry this in
+/// `Env`, and aggregates over a mix of versions are meaningless.
+///
+/// * v2 — store-grounded planner, per-question coverage in the view,
+///   extract's don't-repeat-yourself rule.
+/// * v3 — the store sample demoted to vocabulary-only (v2's planner wrote
+///   questions about whatever was in the sample), and anchors made to name
+///   the question they serve.
+/// * v4-reachability — the scorer is given each candidate's claim (it saw
+///   only ids and edge labels before) and a count of that candidate's
+///   unopened neighbours, and told to score a route as well as a
+///   destination.
+/// * v5-reachability — adds each candidate's kind/status to the listing,
+///   and requires a one-sentence `why` per score, recorded in the trace.
+/// * v6-reachability — the candidate id leads its listing entry and is
+///   labelled (v5 opened with the cue it was reached from, and the judge
+///   returned that one), and the planner must ask one question about
+///   current state so a walk doesn't stop at the diagnosis.
+/// * v7-reachability — the planner marks its current-state question so
+///   walk() can check the provenance of what answers it, and extract is
+///   told that scope caveats and non-answers are not findings.
+/// * v9-relevance-gate — the scorer returns `relevance` and `reach` as two
+///   separate numbers instead of one blended score, and `walk()` combines
+///   them (`relevance * (1 + reach_weight * reach)`) with `reach_weight`
+///   decaying as the notebook fills. v8's single score could be justified
+///   entirely by "may lead somewhere", which is a good bet in round 1 and
+///   wandering in round 4; splitting it forces the relevance judgment to be
+///   stated rather than dissolved into the justification, and the
+///   multiplicative form stops a thin cue climbing on its neighbours alone.
+/// * v8-reachability — anchoring is allowed to come back empty. v7 offered
+///   "a single anchor is a fine answer" as its floor, which sanctioned one
+///   and left zero unmentioned, so a task the store had nothing on got
+///   answered with the closest available cue — and a wrong anchor is read
+///   in full before anything is learned. The empty list is now an explicit
+///   answer, guarded against being the lazy one.
+///
+/// That last one is named rather than numbered on purpose. The
+/// `score-prompt-v4` branch forked from v3 and has its own v4..v6 meaning
+/// entirely different things, so a trace tagged plain "v4" would not say
+/// which of the two experiments produced it — which is the whole reason
+/// `Env` carries this field.
+pub const PROMPT_VERSION: &str = "v9-relevance-gate";
+
+/// The `Env` stamped onto a notebook: which model, which prompts, and what
+/// the store looked like at the time.
+///
+/// Shared rather than built at each call site. Two callers stamp it —
+/// `knowledge walk` and the eval target — and an aggregate over traces
+/// whose `store_index_hash` was computed from a differently-rendered index
+/// would silently compare walks of two different stores. Rendering the
+/// index the same way in both places is the whole point, so it happens once
+/// here.
+pub fn env_for(cues: &[Cue], model: String) -> Env {
+    let index_text = render::cue_index(cues, &CueIndexOptions::default());
+    let store_index_hash =
+        Sha256::digest(index_text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    Env {
+        model,
+        prompt_version: PROMPT_VERSION.to_string(),
+        store_cue_count: cues.len(),
+        store_index_hash,
+    }
+}
+
 const PLAN_SYSTEM: &str = "You break a research task into the specific, checkable questions \
     a graph walk should try to answer. Return JSON only: {\"questions\": [{\"text\": \"...\", \
     \"current_state\": false}]}. \
@@ -111,7 +193,11 @@ const ANCHOR_SYSTEM: &str = "You pick starting points for a graph walk from a li
     confidence is 0.0-1.0: how sure you are that this cue actually bears on that question, not \
     how interesting it looks. Be strict — a wrong anchor is read in full before anything is \
     learned, so it costs more than a missed one. Two well-justified anchors beat five hopeful \
-    ones, and returning a single anchor is a fine answer.";
+    ones, and returning a single anchor is a fine answer. So is returning none: if nothing in \
+    the listing actually bears on any of the questions, return an empty anchors list and say so \
+    in why. A store that holds nothing on this task should be reported as holding nothing, not \
+    answered with the closest thing available. Do not return an empty list merely because the \
+    choice is hard — only because no cue clears the bar.";
 
 const EXTRACT_SYSTEM: &str = "You're reading one cue's full context during a graph walk. You \
     are shown PROPOSITIONS (paraphrased findings) and a SOURCES listing with metadata only — \
@@ -147,13 +233,30 @@ const EXAMINE_SYSTEM: &str = "You're looking at one source's actual verbatim tex
     quote it or paraphrase it closely, don't embellish beyond what's written. findings may be \
     empty if, on reading it, there's nothing here worth keeping beyond what was already known.";
 
-const SCORE_SYSTEM: &str = "You're scoring which candidate cues are worth opening next in a \
+const SCORE_SYSTEM: &str = "You're assessing which candidate cues are worth opening next in a \
     graph walk, given what's already been found. Return JSON only: {\"scores\": [{\"cue\": \
-    \"n002\", \"score\": 0.0, \"why\": \"...\"}], \"taken\": [\"n002\"]}. score is \
-    0.0-1.0; taken is the subset worth opening next, within the stated beam width. why is one \
-    short sentence saying what that score turned on — required for every score, including the \
-    ones you take. Name the actual reason: redundant with a specific finding, off-task, a dead \
-    end, a route to something missing. \"seems relevant\" says nothing.\n\n\
+    \"n002\", \"relevance\": 0.0, \"reach\": 0.0, \"why\": \"...\"}], \"taken\": \
+    [\"n002\"]}. taken is the subset worth opening next, within the stated beam width.\n\n\
+    You give TWO separate numbers, both 0.0-1.0, and they answer different questions:\n\
+    * relevance — how much THIS CUE'S OWN CLAIM bears on the open questions. Judge the claim \
+    in front of you, not where it might lead. A cue about a different subject is low relevance \
+    even when it sits next to something promising.\n\
+    * reach — what this cue's UNVISITED NEIGHBORS might offer that the notebook lacks. A cue \
+    whose own claim restates what you already know, but which has unvisited neighbors, is a \
+    route, not a repeat, and that is what reach is for.\n\n\
+    Do not fold one into the other. A candidate you would only open because of where it leads \
+    has LOW relevance and HIGH reach, and saying so plainly is the answer — not a single \
+    middling number that hides which of the two you meant. These are combined afterwards, and \
+    reach can only ever add to relevance, never stand in for it: a cue with nothing to say for \
+    itself will not be opened on the promise of its neighbors, so do not inflate its relevance \
+    to make that happen.\n\n\
+    Note that a hub restating the notebook is not irrelevant, only unoriginal — if its claim \
+    genuinely bears on an open question, its relevance is high even though you have read the \
+    same fact elsewhere. Low relevance means off the question, not already known.\n\n\
+    why is one short sentence saying what those numbers turned on — required for every \
+    candidate, including the ones you take. Name the actual reason: redundant with a specific \
+    finding, off-task, a dead end, a route to something missing. \"seems relevant\" says \
+    nothing.\n\n\
     Each candidate is listed as `candidate <id> [kind/status] · reached from <other id> via \
     <edge> · N unvisited neighbors`, with its claim on the following line. The id you score is \
     the one directly after the word `candidate` — every entry in scores[].cue and in taken[] \
@@ -163,17 +266,7 @@ const SCORE_SYSTEM: &str = "You're scoring which candidate cues are worth openin
     usually carries what a notebook lacks, while an `observation` often restates a lesson \
     already drawn from the incident next to it. A `fix` that is `active` is current practice; a \
     `decision` that is `resolved` is settled history. The count is how many of that cue's own \
-    neighbors this walk has not opened.\n\n\
-    A candidate is worth opening for either of two reasons, and you should score for both:\n\
-    1. It would add a finding the notebook lacks.\n\
-    2. It is a step toward findings the notebook lacks — a candidate whose own claim restates \
-    what you already know, but which has unvisited neighbors, is a route, not a repeat. Score \
-    it on where it leads.\n\n\
-    A cue with several unvisited neighbors that sits between what you know and what you don't \
-    is often the highest-value open available, even when its claim adds nothing by itself. \
-    Down-score a candidate only when it both restates what the notebook already has AND leads \
-    nowhere new — re-collecting a known fact from a dead end is the one case that wastes \
-    budget outright.";
+    neighbors this walk has not opened.";
 
 const DONE_SYSTEM: &str = "You decide whether a graph walk should stop. Return JSON only: \
     {\"done\": true|false, \"reason\": \"Answered\" | \"NoGain\"}. reason is only meaningful \
@@ -354,10 +447,17 @@ impl Judge for HttpJudge {
         #[derive(Deserialize)]
         struct ScoreEntryWire {
             cue: String,
-            score: f32,
+            /// This cue's own claim against the open questions.
+            relevance: f32,
+            /// What its unvisited neighbours might offer. Defaulted, so a
+            /// judge that answers only about relevance still counts — the
+            /// candidate then scores on relevance alone, which is the
+            /// conservative reading rather than a dropped answer.
+            #[serde(default)]
+            reach: f32,
             /// Defaulted rather than required: a judge that omits it should
-            /// still have its scores counted, since the reason is
-            /// diagnostic and the score is the decision.
+            /// still have its assessment counted, since the reason is
+            /// diagnostic and the numbers are the decision.
             #[serde(default)]
             why: String,
         }
@@ -380,23 +480,22 @@ impl Judge for HttpJudge {
         );
         let wire: Wire = self.client.complete_json(SCORE_SYSTEM, &user).await?;
 
-        // from/via come from what we offered, not from the model — a
-        // hallucinated cue id that wasn't a real candidate is dropped. This
-        // does NOT enforce beam width or validate `taken` — that's walk()'s
-        // job, uniformly for every Judge impl, not just this one.
-        let candidates: Vec<Candidate> = wire
+        // A hallucinated cue id that wasn't a real candidate is dropped.
+        // This does NOT combine the two numbers, enforce beam width, or
+        // validate `taken` — those are walk()'s job, uniformly for every
+        // Judge impl rather than once per impl. Combining in particular
+        // depends on how far along the walk is, which this call can't see.
+        let candidates: Vec<CandidateAssessment> = wire
             .scores
             .into_iter()
-            .filter_map(|s| {
-                candidates.iter().find(|c| c.cue == s.cue).map(|c| Candidate {
-                    cue: c.cue.clone(),
-                    from: c.from.clone(),
-                    via: c.via,
-                    score: s.score,
-                    // Collapsed to one line: this lands in a trace table and
-                    // a rendered notebook, both of which a newline breaks.
-                    why: crate::view::one_line_within(&s.why, WHY_IN_TRACE),
-                })
+            .filter(|s| candidates.iter().any(|c| c.cue == s.cue))
+            .map(|s| CandidateAssessment {
+                cue: s.cue,
+                relevance: s.relevance,
+                reach: s.reach,
+                // Collapsed to one line: this lands in a trace table and a
+                // rendered notebook, both of which a newline breaks.
+                why: crate::view::one_line_within(&s.why, WHY_IN_TRACE),
             })
             .collect();
 

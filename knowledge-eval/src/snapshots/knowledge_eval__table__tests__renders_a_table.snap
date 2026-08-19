@@ -1,0 +1,12 @@
+---
+source: src/table.rs
+expression: "render(&table(), Layout::Table)"
+---
+## Cases
+
+|:-|-:|-:|
+|**case**|**recall**|**runs**|
+|-|-|-|
+|clicks|0.75|3|
+|latency|1.00|3|
+|-|-|-|

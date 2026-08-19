@@ -1,0 +1,8 @@
+---
+source: src/table.rs
+expression: "render(&table(), Layout::List)"
+---
+## Cases
+
+* `clicks` — *recall* 0.75 · *runs* 3
+* `latency` — *recall* 1.00 · *runs* 3

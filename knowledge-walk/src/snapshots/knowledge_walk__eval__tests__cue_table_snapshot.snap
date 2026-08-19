@@ -1,0 +1,17 @@
+---
+source: src/eval.rs
+expression: "knowledge_eval::table::render(&cue_table(&reports()))"
+---
+## Cues
+
+|:-|:-|-:|-:|-:|-:|:-|
+|**cue**|**role**|**opened**|**contributed**|**offered**|**median**|**lost**|
+|-|-|-|-|-|-|-|
+|clicks/n020|expect|0|0|6|0.32|yes|
+|clicks/n003|avoid|3|0|0|—|no|
+|clicks/n017|expect|3|3|0|—|no|
+|clicks/n018|expect|3|3|3|0.80|no|
+|clicks/n021|expect|1|1|0|—|no|
+|clicks/n006|avoid|0|0|0|—|no|
+|clicks/n022|bonus|0|0|0|—|no|
+|-|-|-|-|-|-|-|

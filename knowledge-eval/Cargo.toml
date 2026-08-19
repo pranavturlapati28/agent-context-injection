@@ -1,0 +1,30 @@
+[package]
+name = "knowledge-eval"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4.45", features = ["serde"] }
+# For `buffer_unordered` — bounded concurrency on a single task. Already in
+# the tree via reqwest, so this is a direct edge on an existing node.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# For `render::Layout` and `NARROW_BELOW` only — the presentation vocabulary
+# every other view in this CLI already lays out by. Nothing domain-shaped is
+# reached for: the harness still never touches a cue, a notebook, or a store,
+# and is handed a root path and a target that know what those words mean.
+#
+# The alternative was a second `Layout` enum owned here, which would have
+# made `display::layout()` need a mapping and let the eval tables drift to a
+# different narrow-terminal threshold than every other table in the tool.
+# One shared type is the whole point.
+knowledge-core = { path = "../knowledge-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+insta = "1"
+tempfile = "3.27.0"
+# Only the mode tests need a runtime to drive the trait's async fn; the
+# harness itself never constructs one.
+tokio = { version = "1", features = ["rt", "macros"] }

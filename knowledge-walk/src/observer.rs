@@ -88,3 +88,32 @@ pub trait WalkObserver {
 /// Watching nothing, which is what `walk()` does when no one asked for
 /// progress — every default applies, including `warn`'s plain stderr.
 impl WalkObserver for () {}
+
+/// Forwards through a reference, so a `&dyn WalkObserver` can be handed to
+/// `walk_with` — which is generic over `O: WalkObserver` and would
+/// otherwise reject it, since `&dyn Trait` doesn't implement `Trait` on its
+/// own.
+///
+/// The caller that needs this is `crate::eval`: the eval target is
+/// constructed once and reused across every run, and whether it's watching
+/// through a `WalkProgress` or through `()` is the CLI's decision made at
+/// runtime. Making the target generic over the observer instead would push
+/// that choice into its type, and duplicate the whole eval call site in the
+/// CLI once per arm.
+impl<T: WalkObserver + ?Sized> WalkObserver for &T {
+    fn planned(&self, questions: &[Question]) {
+        (**self).planned(questions)
+    }
+    fn phase_start(&self, phase: &Phase) {
+        (**self).phase_start(phase)
+    }
+    fn phase_done(&self, phase: &Phase) {
+        (**self).phase_done(phase)
+    }
+    fn recorded(&self, event: &TraceEvent, nb: &Notebook) {
+        (**self).recorded(event, nb)
+    }
+    fn warn(&self, message: &str) {
+        (**self).warn(message)
+    }
+}

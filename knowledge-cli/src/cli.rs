@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use chrono::{DateTime, Utc};
 use knowledge_core::context::{Confidence, Proposition, Source, SourceRole};
 use knowledge_core::cue::{Status, Kind, Validity};
@@ -27,6 +27,7 @@ pub enum Commands {
     Neighbors(NeighborsArgs),
     Source(SourceArgs),
     Walk(WalkArgs),
+    Eval(EvalArgs),
     ListEdgeProposals,
     AcceptEdgeProposal(AcceptEdgeProposalArgs),
     RejectEdgeProposal(RejectEdgeProposalArgs),
@@ -371,6 +372,22 @@ pub enum MinRounds {
 /// worth acting on.
 pub const CONDITIONAL_FLOOR: usize = 2;
 
+impl MinRounds {
+    /// The two `Budget` fields this maps onto: a floor, and whether
+    /// progress keeps the walk open past it.
+    ///
+    /// `min_rounds` is clamped to `max_rounds` — a floor above the ceiling
+    /// would mean the agent is never asked whether it's done and every walk
+    /// ends on `DoneReason::Budget`. Shared by `walk` and `eval run` so the
+    /// same flag can't mean two different budgets.
+    pub fn resolve(self, max_rounds: usize) -> (usize, bool) {
+        match self {
+            MinRounds::Fixed(n) => (n.min(max_rounds), false),
+            MinRounds::Conditional => (CONDITIONAL_FLOOR.min(max_rounds), true),
+        }
+    }
+}
+
 fn parse_min_rounds(raw: &str) -> Result<MinRounds, String> {
     if raw.eq_ignore_ascii_case("conditional") {
         return Ok(MinRounds::Conditional);
@@ -450,4 +467,126 @@ pub struct SourceArgs {
     /// Index into that context's ground_truth.
     #[arg(long)]
     pub src_idx: usize,
+}
+/// `knowledge eval <mode> <target> [options]`.
+///
+/// The target is positional on every mode so the shape stays uniform as
+/// targets are added — `eval report walk` and `eval report link` differ in
+/// one word, and nothing about the mode has to know which.
+#[derive(Args)]
+pub struct EvalArgs {
+    #[command(subcommand)]
+    pub mode: EvalMode,
+}
+
+#[derive(Subcommand)]
+pub enum EvalMode {
+    /// Run every case in a task file and index the artifacts.
+    Run(EvalRunArgs),
+    /// Run a grid of configurations under one label. Not implemented.
+    Sweep(EvalStubArgs),
+    /// Score saved runs with an LLM judge. Not implemented.
+    Judge(EvalStubArgs),
+    /// Aggregate a saved label.
+    Report(EvalReportArgs),
+    /// Two labels, side by side.
+    Compare(EvalCompareArgs),
+}
+
+/// What is being evaluated. One variant today; the harness itself is
+/// generic over this, so a second is an `impl Evaluable` block and a line
+/// here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EvalTarget {
+    Walk,
+}
+
+#[derive(Args)]
+pub struct EvalRunArgs {
+    #[arg(value_enum)]
+    pub target: EvalTarget,
+
+    /// JSON file holding an array of cases.
+    #[arg(long)]
+    pub tasks: PathBuf,
+
+    /// How many times to run each case. Re-running an existing label adds
+    /// this many more runs rather than replacing what's there.
+    #[arg(long, default_value_t = 1)]
+    pub runs: usize,
+
+    /// Names the directory these runs are indexed under, and the thing
+    /// `report` and `compare` refer to.
+    #[arg(long)]
+    pub label: String,
+
+    /// Overrides the model configured at `init`.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    #[arg(long, default_value_t = 6)]
+    pub max_rounds: usize,
+
+    /// A number of rounds, or `conditional` — see `walk --min-rounds`.
+    #[arg(long, default_value = "conditional", value_parser = parse_min_rounds)]
+    pub min_rounds: MinRounds,
+
+    #[arg(long, default_value_t = 4)]
+    pub beam_width: usize,
+
+    #[arg(long, default_value_t = 20)]
+    pub max_opens: usize,
+
+    #[arg(long, default_value_t = 10)]
+    pub max_descents: usize,
+
+    /// Lets the agent read flagged sources verbatim — see `walk --dive`.
+    #[arg(long)]
+    pub dive: bool,
+
+    /// How many runs to have in flight at once. 1 (the default) is
+    /// sequential.
+    ///
+    /// The walks are waiting on the provider, not on this machine, so a
+    /// few at a time is most of the win. The ceiling that binds is the
+    /// provider's rate limit, which they all share — past a handful the
+    /// extra runs buy 429s and backoff rather than speed. Rate limits are
+    /// retried indefinitely, so raising this trades a slower per-run time
+    /// for a faster wall clock, never a failure.
+    ///
+    /// Above 1 the per-walk detail is suppressed: rounds and opens from
+    /// several walks interleaved into one stream describe no walk at all.
+    #[arg(long, default_value_t = 1)]
+    pub concurrency: usize,
+}
+
+#[derive(Args)]
+pub struct EvalReportArgs {
+    #[arg(value_enum)]
+    pub target: EvalTarget,
+
+    #[arg(long)]
+    pub label: String,
+}
+
+#[derive(Args)]
+pub struct EvalCompareArgs {
+    #[arg(value_enum)]
+    pub target: EvalTarget,
+
+    /// The label to read as the baseline.
+    pub a: String,
+
+    /// The label to read as the change.
+    pub b: String,
+}
+
+/// Modes whose command-line shape is settled but whose behaviour isn't
+/// built yet. They take a target and nothing else on purpose: the flags
+/// belong to the feature, and inventing them now would fix a shape before
+/// there's anything to hold it up.
+#[derive(Args)]
+pub struct EvalStubArgs {
+    #[arg(value_enum)]
+    pub target: EvalTarget,
 }

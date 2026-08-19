@@ -1,0 +1,12 @@
+---
+source: src/eval.rs
+expression: "knowledge_eval::table::render(&case_table(&reports()))"
+---
+## Cases
+
+|:-|-:|-:|-:|-:|-:|-:|-:|-:|-:|
+|**case**|**runs**|**recall**|**consistent**|**precision**|**avoid**|**bonus**|**opens**|**llm**|**answered**|
+|-|-|-|-|-|-|-|-|-|-|
+|clicks|3|0.58|0|0.69|3|0|3.33|7.00|0.50|
+|unanswerable|1|1.00|1|0.00|0|0|0.00|3.00|0.00|
+|-|-|-|-|-|-|-|-|-|-|

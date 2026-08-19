@@ -3,6 +3,7 @@ pub mod add_cue;
 pub mod attach_context;
 pub mod delete_cue;
 pub mod delete_edge;
+pub mod eval;
 pub mod init;
 pub mod link;
 pub mod list_cues;

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chrono::Utc;
 use knowledge_core::cue::{Kind, Status};
-use knowledge_core::notebook::{Budget, Env};
+use knowledge_core::notebook::{Budget, Candidate, Env};
 use knowledge_core::render::{self, CueIndexOptions};
 use knowledge_core::{
     Actor, DoneReason, EdgeType, Entry, Knowledge, Notebook, Origin, SkipStage, TraceEvent,
@@ -64,6 +64,24 @@ impl<'o, O: WalkObserver> Journal<'o, O> {
         self.observer.recorded(&just_recorded.event, &self.notebook);
     }
 
+    /// Announces an LLM call and counts it, as one operation.
+    ///
+    /// Both together because they are the same event: every `Phase` is
+    /// exactly one judge call (see `crate::observer::Phase`), so a judge
+    /// call added later cannot report progress without also being counted.
+    /// Incrementing at each of the half-dozen call sites by hand is the
+    /// version where the next one gets missed and `spent.llm_calls` quietly
+    /// under-reports — worse than not reporting it at all, because a
+    /// cost-per-run number that is merely wrong still reads as an answer.
+    fn phase_start(&mut self, phase: &Phase) {
+        self.notebook.spent.llm_calls += 1;
+        self.observer.phase_start(phase);
+    }
+
+    fn phase_done(&self, phase: &Phase) {
+        self.observer.phase_done(phase);
+    }
+
     fn warn(&self, message: String) {
         self.observer.warn(&message);
     }
@@ -100,6 +118,60 @@ fn retain_noting<O: WalkObserver>(
     let before = entries.len();
     entries.retain(keep);
     journal.note_dropped(cue_id, before - entries.len(), reason);
+}
+
+/// The most a promising neighbourhood can add, as a multiplier on
+/// relevance. At full weight a candidate scores at most `1.8 x` its own
+/// relevance, so a cue assessed at 0.2 cannot climb past 0.36 however
+/// inviting its neighbours look.
+const MAX_REACH_WEIGHT: f32 = 0.8;
+
+/// How much reachability is worth right now.
+///
+/// Full weight while nothing is answered, decaying to nothing once
+/// everything is. Early on, following a thin cue toward something unknown
+/// is a good bet — the walk has no findings to lose and every door is worth
+/// trying. Four rounds in with every question answered it is wandering, and
+/// the same "may lead somewhere" that justified a good open in round 1
+/// justifies a bad one in round 4.
+///
+/// Deliberately a function of what has been *answered* rather than of the
+/// round number. A walk that answers everything in two rounds should stop
+/// paying for reach in round 3; one that has answered nothing by round 5
+/// still needs the exploration. The round number only correlates with
+/// progress, and it is progress that this is about.
+///
+/// An empty question list is fully answered — there is nothing left to
+/// reach toward, and the alternative is a division by zero.
+fn reach_weight(answered: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let fraction_answered = answered as f32 / total as f32;
+    MAX_REACH_WEIGHT * (1.0 - fraction_answered)
+}
+
+/// Combines the judge's two assessments into the one number the beam ranks
+/// on: `relevance * (1 + reach_weight * reach)`.
+///
+/// Multiplicative rather than additive so that relevance *gates*. Under a
+/// sum, a candidate with nothing to say for itself could out-score a
+/// genuinely relevant one on the strength of its neighbourhood alone, which
+/// is the failure this exists to stop. Under a product, reach can only
+/// amplify a reason that was already there.
+///
+/// This does not weaken the thing reachability was added for. A hub whose
+/// claim restates the notebook is not *irrelevant* — it is unoriginal, and
+/// those are different. Its relevance stays high and reach lifts it
+/// further; only a candidate that is genuinely thin on the question gets
+/// held down.
+///
+/// Both inputs are clamped: they come from a model, and an unclamped
+/// relevance of 5.0 would sail past every honest candidate on the board.
+fn combined_score(relevance: f32, reach: f32, reach_weight: f32) -> f32 {
+    let relevance = relevance.clamp(0.0, 1.0);
+    let reach = reach.clamp(0.0, 1.0);
+    relevance * (1.0 + reach_weight * reach)
 }
 
 /// Kinds that can carry an outcome. A current-state question — what was
@@ -227,6 +299,10 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
     };
     observer.planned(&questions);
     let mut nb = Journal::new(Notebook::new(task, questions, env, budget), observer);
+    // `plan` ran before there was a notebook to count it in — it is what
+    // produced the questions this notebook is built from. Every call after
+    // this one goes through `Journal::phase_start` and counts itself.
+    nb.spent.llm_calls = 1;
 
     // The one place every judge output gets checked against reality,
     // regardless of which Judge impl produced it — a hallucinated id from
@@ -256,10 +332,10 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
 
     let index_text = render::cue_index(&cues, &CueIndexOptions::default());
     let anchors = {
-        observer.phase_start(&Phase::Anchoring);
+        nb.phase_start(&Phase::Anchoring);
         let chosen =
             judge.select_anchors(&nb.task, &nb.questions, &index_text, &nb.budget).await;
-        observer.phase_done(&Phase::Anchoring);
+        nb.phase_done(&Phase::Anchoring);
         chosen?
     };
 
@@ -378,9 +454,9 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
             let view = summary(&nb);
             let decision = {
                 let phase = Phase::Extracting { cue: cue_id.clone() };
-                observer.phase_start(&phase);
+                nb.phase_start(&phase);
                 let extracted = judge.extract(&view, &cue_md).await;
-                observer.phase_done(&phase);
+                nb.phase_done(&phase);
                 extracted?
             };
 
@@ -455,9 +531,9 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
                 };
                 let view = summary(&nb);
                 let phase = Phase::Examining { cue: cue_id.clone(), ctx: d.ctx, src: d.src };
-                observer.phase_start(&phase);
+                nb.phase_start(&phase);
                 let result = judge.examine_source(&view, &cue_md, &source.text, &d.why).await;
-                observer.phase_done(&phase);
+                nb.phase_done(&phase);
                 let examined = match result {
                     Ok(e) => e,
                     Err(e) => {
@@ -635,9 +711,9 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         let done = if below_floor || still_productive {
             DoneDecision { done: false, reason: None }
         } else {
-            observer.phase_start(&Phase::CheckingDone);
+            nb.phase_start(&Phase::CheckingDone);
             let verdict = judge.check_done(&summary(&nb)).await;
-            observer.phase_done(&Phase::CheckingDone);
+            nb.phase_done(&Phase::CheckingDone);
             verdict?
         };
         if done.done {
@@ -685,11 +761,41 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
 
         let scored = {
             let phase = Phase::Scoring { candidates: deduped.len() };
-            observer.phase_start(&phase);
+            nb.phase_start(&phase);
             let verdict = judge.score_frontier(&summary(&nb), &deduped, &nb.budget).await;
-            observer.phase_done(&phase);
+            nb.phase_done(&phase);
             verdict?
         };
+
+        // The two assessments become one comparable number here, not in
+        // the judge — the weight depends on how much of the notebook is
+        // still open, which the scoring call is never told.
+        let weight = reach_weight(
+            nb.questions.iter().filter(|q| q.answered).count(),
+            nb.questions.len(),
+        );
+        let offered_by_id: HashMap<&str, &FrontierCandidate> =
+            deduped.iter().map(|c| (c.cue.as_str(), c)).collect();
+        let scored_candidates: Vec<Candidate> = scored
+            .candidates
+            .iter()
+            .filter_map(|a| {
+                // from/via are taken from what the walk offered rather than
+                // from the judge, so a trace can't record an edge that was
+                // never traversed.
+                offered_by_id.get(a.cue.as_str()).map(|offered| Candidate {
+                    cue: a.cue.clone(),
+                    from: offered.from.clone(),
+                    via: offered.via,
+                    relevance: a.relevance.clamp(0.0, 1.0),
+                    reach: a.reach.clamp(0.0, 1.0),
+                    score: combined_score(a.relevance, a.reach, weight),
+                    why: a.why.clone(),
+                })
+            })
+            .collect();
+        let score_of: HashMap<&str, f32> =
+            scored_candidates.iter().map(|c| (c.cue.as_str(), c.score)).collect();
 
         // `taken` is validated and capped here rather than trusted from the
         // judge: a hallucinated id that was never offered as a candidate,
@@ -697,9 +803,23 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         // straight into next round's frontier and walk() would try to open
         // a cue that doesn't exist.
         let candidate_ids: HashSet<&str> = deduped.iter().map(|c| c.cue.as_str()).collect();
+        // Ranked by the combined score before the beam width is applied,
+        // rather than kept in the order the judge listed them. When the
+        // judge takes more than the beam holds, this is where the gate
+        // bites: the picks that survive are the ones relevance actually
+        // supports, not the ones that happened to be named first.
+        let mut ranked_taken: Vec<&String> = scored.taken.iter().collect();
+        ranked_taken.sort_by(|a, b| {
+            let (a, b) = (
+                score_of.get(a.as_str()).copied().unwrap_or(0.0),
+                score_of.get(b.as_str()).copied().unwrap_or(0.0),
+            );
+            b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
         let mut taken: Vec<String> = Vec::new();
         let mut seen_taken: HashSet<String> = HashSet::new();
-        for id in &scored.taken {
+        for id in ranked_taken {
             if !candidate_ids.contains(id.as_str()) {
                 nb.record(TraceEvent::Skipped {
                     cue: id.clone(),
@@ -774,7 +894,7 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
         nb.record(TraceEvent::Scored {
             round,
             offered: deduped.len(),
-            candidates: scored.candidates.clone(),
+            candidates: scored_candidates,
             taken: taken.clone(),
         });
         frontier = taken;
@@ -797,7 +917,7 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
 mod tests {
     use super::*;
     use crate::judge::{
-        AnchorDecision, AnchorPick, DescendTrigger, DoneDecision, ExamineDecision,
+        AnchorDecision, AnchorPick, CandidateAssessment, DescendTrigger, DoneDecision, ExamineDecision,
         ExaminedFinding,
         ExtractDecision, MissingEdgeNote, MockJudge, ScoreDecision,
     };
@@ -995,6 +1115,315 @@ mod tests {
         assert_eq!(nb.spent.rounds, 1);
     }
 
+    #[test]
+    fn relevance_gates_so_reach_can_amplify_but_never_substitute() {
+        // The case this exists for: a thin cue with an inviting
+        // neighbourhood. At full reach weight it still can't clear ~0.36.
+        let thin = combined_score(0.2, 1.0, MAX_REACH_WEIGHT);
+        assert!(thin <= 0.37, "{thin}");
+
+        // And the case it must not break: a hub whose claim restates the
+        // notebook is unoriginal, not irrelevant. High relevance plus high
+        // reach still scores high — that was the whole point of adding
+        // reachability, and gating must not undo it.
+        let hub = combined_score(0.9, 1.0, MAX_REACH_WEIGHT);
+        assert!(hub > 1.5, "{hub}");
+        assert!(hub > thin * 4.0, "a real hub must not be held down with the tombstones");
+    }
+
+    #[test]
+    fn reach_cannot_rescue_a_candidate_with_no_relevance_at_all() {
+        assert_eq!(combined_score(0.0, 1.0, MAX_REACH_WEIGHT), 0.0);
+    }
+
+    #[test]
+    fn reach_weight_decays_as_the_notebook_fills() {
+        assert_eq!(reach_weight(0, 4), MAX_REACH_WEIGHT, "nothing answered: explore freely");
+        assert_eq!(reach_weight(2, 4), MAX_REACH_WEIGHT / 2.0);
+        assert_eq!(reach_weight(4, 4), 0.0, "everything answered: reach buys nothing");
+    }
+
+    #[test]
+    fn an_empty_question_list_does_not_divide_by_zero() {
+        assert_eq!(reach_weight(0, 0), 0.0);
+        assert!(!reach_weight(0, 0).is_nan());
+    }
+
+    #[test]
+    fn the_same_candidate_scores_lower_late_than_early() {
+        // Rounds 1-2 used reachability correctly; rounds 3-4 used it to
+        // wander. Identical assessment, different point in the walk.
+        let early = combined_score(0.2, 0.9, reach_weight(0, 4));
+        let late = combined_score(0.2, 0.9, reach_weight(4, 4));
+        assert!(early > late, "{early} vs {late}");
+        assert_eq!(late, 0.2, "with nothing left to reach toward, only relevance remains");
+    }
+
+    #[test]
+    fn assessments_out_of_range_cannot_outrank_honest_ones() {
+        // The numbers come from a model. An unclamped relevance of 5.0
+        // would sail past every candidate that answered in good faith.
+        let liar = combined_score(5.0, 5.0, MAX_REACH_WEIGHT);
+        let honest = combined_score(1.0, 1.0, MAX_REACH_WEIGHT);
+        assert_eq!(liar, honest);
+    }
+
+    #[tokio::test]
+    async fn a_thin_candidate_is_outranked_by_a_relevant_one_within_the_beam() {
+        // Both are taken by the judge, the beam holds one. The gate decides
+        // which survives — and it must not be "whichever was listed first".
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let thin = add_cue(&mut k, "tombstone, unrelated subject");
+        let solid = add_cue(&mut k, "directly on the question");
+        k.link(&n1, EdgeType::Related, &thin).unwrap();
+        k.link(&n1, EdgeType::Related, &solid).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 1,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+        judge.push_score(ScoreDecision {
+            candidates: vec![
+                // Listed first, and justified entirely on where it leads.
+                CandidateAssessment { cue: thin.clone(), relevance: 0.2, reach: 1.0, why: String::new() },
+                CandidateAssessment { cue: solid.clone(), relevance: 0.8, reach: 0.0, why: String::new() },
+            ],
+            taken: vec![thin.clone(), solid.clone()],
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let mut budget = budget(3);
+        budget.beam_width = 1;
+        let nb = walk(&root, "task".to_string(), budget, &judge, env(), false).await.unwrap();
+
+        let opened: Vec<&str> = nb
+            .trace
+            .iter()
+            .filter_map(|t| match &t.event {
+                TraceEvent::Opened { cue, .. } => Some(cue.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(opened.contains(&solid.as_str()), "the relevant cue won the beam: {opened:?}");
+        assert!(!opened.contains(&thin.as_str()), "the thin one lost it: {opened:?}");
+    }
+
+    #[tokio::test]
+    async fn the_trace_records_both_judgments_not_just_the_combined_score() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let n2 = add_cue(&mut k, "second claim");
+        k.link(&n1, EdgeType::Related, &n2).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 1,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+        judge.push_score(ScoreDecision {
+            candidates: vec![CandidateAssessment {
+                cue: n2.clone(),
+                relevance: 0.25,
+                reach: 1.0,
+                why: "only a route".to_string(),
+            }],
+            taken: vec![],
+        });
+
+        let nb = walk(&root, "task".to_string(), budget(2), &judge, env(), false).await.unwrap();
+
+        let scored: Vec<&Candidate> = nb
+            .trace
+            .iter()
+            .filter_map(|t| match &t.event {
+                TraceEvent::Scored { candidates, .. } => Some(candidates),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let c = scored.first().expect("one candidate was scored");
+        // Both halves survive into the trace: the diagnostic is being able
+        // to see that a 0.45 was a 0.25 relevance lifted by its neighbours,
+        // rather than a genuinely middling cue.
+        assert_eq!(c.relevance, 0.25);
+        assert_eq!(c.reach, 1.0);
+        assert!((c.score - 0.45).abs() < 0.001, "0.25 * (1 + 0.8 * 1.0) = 0.45, got {}", c.score);
+        // from/via come from the walk, never from the judge.
+        assert_eq!(c.from, n1);
+    }
+
+    #[tokio::test]
+    async fn anchoring_nothing_is_a_clean_walk_not_a_failure() {
+        // A task the store genuinely has nothing on. Finding nothing is the
+        // correct answer, so it has to come back as a finished walk with an
+        // empty notebook — not an error, and not one hopeful cue read in
+        // full to avoid returning empty-handed.
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        add_cue(&mut k, "something unrelated");
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![],
+            considered: 1,
+            why: "nothing in the listing bears on the question".to_string(),
+        });
+
+        let nb = walk(&root, "task".to_string(), budget(3), &judge, env(), false).await.unwrap();
+
+        assert_eq!(nb.spent.opens, 0, "nothing was read");
+        assert!(nb.entries.is_empty());
+        assert!(nb.trace.iter().any(|t| matches!(
+            &t.event,
+            TraceEvent::Anchored { cues, .. } if cues.is_empty()
+        )), "the empty anchoring is on the record, with the judge's reason");
+        assert!(nb.trace.iter().any(|t| matches!(
+            t.event,
+            TraceEvent::Done { reason: DoneReason::NoGain }
+        )));
+        // extract/score/check_done were never scripted — MockJudge would
+        // have panicked had walk() reached for any of them.
+        assert_eq!(judge.calls(), 2, "plan and select_anchors, and nothing after");
+    }
+
+    #[tokio::test]
+    async fn anchors_below_the_confidence_floor_leave_the_walk_with_nothing() {
+        // The same outcome reached the other way: the judge did name cues,
+        // but nothing it named clears the bar. Dropping every pick must
+        // land in the same place as being handed none — otherwise the floor
+        // is only enforceable when the judge already agrees with it.
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "vaguely topical claim");
+        let n2 = add_cue(&mut k, "another vaguely topical claim");
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![
+                AnchorPick { cue: n1, question_idx: Some(0), confidence: 0.2 },
+                AnchorPick { cue: n2, question_idx: Some(0), confidence: 0.4 },
+            ],
+            considered: 2,
+            why: "these look related but I'm not confident".to_string(),
+        });
+
+        let nb = walk(&root, "task".to_string(), budget(3), &judge, env(), false).await.unwrap();
+
+        assert_eq!(nb.spent.opens, 0, "a hopeful anchor is not worth a full read");
+        assert_eq!(
+            nb.trace
+                .iter()
+                .filter(|t| matches!(
+                    &t.event,
+                    TraceEvent::Skipped { why, .. } if why.contains("below the floor")
+                ))
+                .count(),
+            2,
+            "and both are on the record with why they went"
+        );
+        assert!(nb.trace.iter().any(|t| matches!(
+            t.event,
+            TraceEvent::Done { reason: DoneReason::NoGain }
+        )));
+    }
+
+    #[tokio::test]
+    async fn every_judge_call_is_counted_in_spent_llm_calls() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue(&mut k, "root claim");
+        let n2 = add_cue(&mut k, "second claim");
+        k.link(&n1, EdgeType::Related, &n2).unwrap();
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 1,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
+        judge.push_done(DoneDecision { done: false, reason: None });
+
+        let nb = walk(&root, "task".to_string(), budget(1), &judge, env(), false).await.unwrap();
+
+        // Against what the judge actually saw, not a hand-written number:
+        // a walk that grows a seventh kind of call should fail here rather
+        // than silently under-report the cost of every run after it.
+        assert_eq!(
+            nb.spent.llm_calls,
+            judge.calls(),
+            "spent.llm_calls must account for every judge call"
+        );
+        assert!(nb.spent.llm_calls > 0, "and it must not be the zero it used to always be");
+    }
+
+    #[tokio::test]
+    async fn the_planning_call_is_counted_even_though_it_precedes_the_notebook() {
+        // `plan` runs before there's a Notebook to count it in — the one
+        // call that can't count itself through `Journal::phase_start`.
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        add_cue(&mut k, "root claim");
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        // No anchors, so the walk stops immediately after planning and
+        // anchoring — two calls, both before any round runs.
+        judge.push_anchors(AnchorDecision {
+            picks: vec![],
+            considered: 1,
+            why: "nothing worth opening".to_string(),
+        });
+
+        let nb = walk(&root, "task".to_string(), budget(1), &judge, env(), false).await.unwrap();
+
+        assert_eq!(nb.spent.llm_calls, judge.calls());
+        assert_eq!(nb.spent.llm_calls, 2, "plan and select_anchors");
+    }
+
+    #[tokio::test]
+    async fn a_dive_counts_its_examine_call() {
+        let (_dir, root) = init_store();
+        let mut k = Knowledge::open(&root, Actor::Walker).unwrap();
+        let n1 = add_cue_with_source(&mut k, "pool size", "the pool was hardcoded to 20");
+
+        let mut judge = MockJudge::new();
+        judge.push_plan(vec![Question { text: "q0".to_string(), answered: false, current_state: false }]);
+        judge.push_anchors(AnchorDecision {
+            picks: vec![anchor(&n1)],
+            considered: 1,
+            why: "start here".to_string(),
+        });
+        judge.push_extract(ExtractDecision {
+            entries: vec![],
+            descend: vec![DescendTrigger { ctx: 0, src: 0, why: "verbatim".to_string() }],
+            missing_edges: vec![],
+        });
+        judge.push_examine(ExamineDecision { findings: vec![] });
+        judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
+
+        let nb = walk(&root, "task".to_string(), budget(2), &judge, env(), true).await.unwrap();
+
+        assert_eq!(nb.spent.descents, 1, "the dive happened");
+        assert_eq!(nb.spent.llm_calls, judge.calls(), "including the examine_source call");
+    }
+
     #[tokio::test]
     async fn revisiting_a_cue_is_skipped_without_a_judge_call() {
         let (_dir, root) = init_store();
@@ -1017,13 +1446,7 @@ mod tests {
         judge.push_done(DoneDecision { done: false, reason: None });
         // n1's only neighbor is n2.
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n2.clone(),
-                from: n1.clone(),
-                via: EdgeType::Related,
-                score: 0.9,
-                why: String::new(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: String::new() }],
             taken: vec![n2.clone()],
         });
         // Round 2: open n2, whose neighbors are n1 (visited) and n3 (new).
@@ -1034,13 +1457,7 @@ mod tests {
         judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
         judge.push_done(DoneDecision { done: false, reason: None });
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n3.clone(),
-                from: n2.clone(),
-                via: EdgeType::Related,
-                score: 0.1,
-                why: String::new(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n3.clone(), relevance: 0.1, reach: 0.0, why: String::new() }],
             taken: vec![],
         });
 
@@ -1101,8 +1518,8 @@ mod tests {
         judge.push_done(DoneDecision { done: false, reason: None });
         judge.push_score(ScoreDecision {
             candidates: vec![
-                Candidate { cue: n2.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.9, why: String::new() },
-                Candidate { cue: n3.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.1, why: String::new() },
+                CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: String::new() },
+                CandidateAssessment { cue: n3.clone(), relevance: 0.1, reach: 0.0, why: String::new() },
             ],
             taken: vec![n2.clone()],
         });
@@ -1146,8 +1563,8 @@ mod tests {
         // that was never offered at all.
         judge.push_score(ScoreDecision {
             candidates: vec![
-                Candidate { cue: n2.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.9, why: String::new() },
-                Candidate { cue: n3.clone(), from: n1.clone(), via: EdgeType::Related, score: 0.8, why: String::new() },
+                CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: String::new() },
+                CandidateAssessment { cue: n3.clone(), relevance: 0.8, reach: 0.0, why: String::new() },
             ],
             taken: vec![n2.clone(), n3.clone(), "n099".to_string()],
         });
@@ -1416,13 +1833,7 @@ mod tests {
         // The successor is the only thing offered. If walk() had offered
         // `old` too, the assertion on candidates below would catch it.
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: successor.clone(),
-                from: n1.clone(),
-                via: EdgeType::SupersededBy,
-                score: 0.9,
-                why: String::new(),
-            }],
+            candidates: vec![CandidateAssessment { cue: successor.clone(), relevance: 0.9, reach: 0.0, why: String::new() }],
             taken: vec![successor.clone()],
         });
         judge.push_extract(ExtractDecision {
@@ -1500,13 +1911,7 @@ mod tests {
         // it's offered as a candidate rather than resolved again in the
         // same expansion, and taking nothing ends the walk here.
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: mid.clone(),
-                from: n1.clone(),
-                via: EdgeType::SupersededBy,
-                score: 0.5,
-                why: String::new(),
-            }],
+            candidates: vec![CandidateAssessment { cue: mid.clone(), relevance: 0.5, reach: 0.0, why: String::new() }],
             taken: vec![],
         });
 
@@ -1558,13 +1963,7 @@ mod tests {
         });
         judge.push_done(DoneDecision { done: false, reason: None });
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n2.clone(),
-                from: n1.clone(),
-                via: EdgeType::Related,
-                score: 0.9,
-                why: String::new(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: String::new() }],
             taken: vec![n2.clone()],
         });
         judge.push_extract(ExtractDecision {
@@ -1756,13 +2155,7 @@ mod tests {
         });
         judge.push_done(DoneDecision { done: false, reason: None });
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n2.clone(),
-                from: n1.clone(),
-                via: EdgeType::Related,
-                score: 0.9,
-                why: String::new(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: String::new() }],
             taken: vec![n2.clone()],
         });
         judge.push_extract(ExtractDecision {
@@ -1980,20 +2373,8 @@ mod tests {
         // the walk would carry on, which isn't what this test is about.
         judge.push_score(ScoreDecision {
             candidates: vec![
-                Candidate {
-                    cue: hub.clone(),
-                    from: anchor_cue.clone(),
-                    via: EdgeType::Related,
-                    score: 0.4,
-                    why: "already covered".to_string(),
-                },
-                Candidate {
-                    cue: leaf.clone(),
-                    from: anchor_cue.clone(),
-                    via: EdgeType::Related,
-                    score: 0.1,
-                    why: "dead end".to_string(),
-                },
+                CandidateAssessment { cue: hub.clone(), relevance: 0.4, reach: 0.0, why: "already covered".to_string() },
+                CandidateAssessment { cue: leaf.clone(), relevance: 0.1, reach: 0.0, why: "dead end".to_string() },
             ],
             taken: vec![],
         });
@@ -2036,20 +2417,8 @@ mod tests {
         judge.push_done(DoneDecision { done: false, reason: None });
         judge.push_score(ScoreDecision {
             candidates: vec![
-                Candidate {
-                    cue: issue.clone(),
-                    from: incident.clone(),
-                    via: EdgeType::Related,
-                    score: 0.9,
-                    why: "open issue, nothing in the notebook addresses it".to_string(),
-                },
-                Candidate {
-                    cue: obs.clone(),
-                    from: incident.clone(),
-                    via: EdgeType::Related,
-                    score: 0.1,
-                    why: "restates the lesson already filed under Q0".to_string(),
-                },
+                CandidateAssessment { cue: issue.clone(), relevance: 0.9, reach: 0.0, why: "open issue, nothing in the notebook addresses it".to_string() },
+                CandidateAssessment { cue: obs.clone(), relevance: 0.1, reach: 0.0, why: "restates the lesson already filed under Q0".to_string() },
             ],
             taken: vec![issue.clone()],
         });
@@ -2169,13 +2538,7 @@ mod tests {
         // override that, or "nothing here is worth opening" becomes
         // unsayable.
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n2.clone(),
-                from: n1.clone(),
-                via: EdgeType::Related,
-                score: 0.05,
-                why: "dead end, and the notebook already has this".to_string(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n2.clone(), relevance: 0.05, reach: 0.0, why: "dead end, and the notebook already has this".to_string() }],
             taken: vec![],
         });
 
@@ -2219,13 +2582,7 @@ mod tests {
         // an observation cannot say what was done about the thing observed.
         judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: fix.clone(),
-                from: observation.clone(),
-                via: EdgeType::ResolvedBy,
-                score: 0.9,
-                why: "the fix itself".to_string(),
-            }],
+            candidates: vec![CandidateAssessment { cue: fix.clone(), relevance: 0.9, reach: 0.0, why: "the fix itself".to_string() }],
             taken: vec![fix.clone()],
         });
         judge.push_extract(ExtractDecision {
@@ -2307,13 +2664,7 @@ mod tests {
         // No check_done scripted for round 1. If walk() asked, MockJudge
         // would panic on the empty queue — that's the assertion.
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n2.clone(),
-                from: n1.clone(),
-                via: EdgeType::Related,
-                score: 0.9,
-                why: "unopened".to_string(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: "unopened".to_string() }],
             taken: vec![n2.clone()],
         });
         judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
@@ -2352,13 +2703,7 @@ mod tests {
             missing_edges: vec![],
         });
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: chain[1].clone(),
-                from: chain[0].clone(),
-                via: EdgeType::Related,
-                score: 0.9,
-                why: "unopened".to_string(),
-            }],
+            candidates: vec![CandidateAssessment { cue: chain[1].clone(), relevance: 0.9, reach: 0.0, why: "unopened".to_string() }],
             taken: vec![chain[1].clone()],
         });
         judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
@@ -2425,13 +2770,7 @@ mod tests {
         // where a bad first anchor still has a chance to be corrected.
         judge.push_extract(ExtractDecision { entries: vec![], descend: vec![], missing_edges: vec![] });
         judge.push_score(ScoreDecision {
-            candidates: vec![Candidate {
-                cue: n2.clone(),
-                from: n1.clone(),
-                via: EdgeType::Related,
-                score: 0.9,
-                why: "unopened".to_string(),
-            }],
+            candidates: vec![CandidateAssessment { cue: n2.clone(), relevance: 0.9, reach: 0.0, why: "unopened".to_string() }],
             taken: vec![n2.clone()],
         });
         judge.push_extract(ExtractDecision {

@@ -819,19 +819,23 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "knowledge-cli"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "clap",
  "console",
  "indicatif",
  "knowledge-agent",
  "knowledge-core",
+ "knowledge-eval",
  "knowledge-walk",
+ "serde_json",
  "sha2",
  "termimad",
  "terminal_size",
@@ -852,6 +856,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "knowledge-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "knowledge-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "knowledge-walk"
 version = "0.1.0"
 dependencies = [
@@ -859,7 +875,10 @@ dependencies = [
  "chrono",
  "knowledge-agent",
  "knowledge-core",
+ "knowledge-eval",
  "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

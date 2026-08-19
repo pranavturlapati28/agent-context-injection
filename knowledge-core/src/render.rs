@@ -585,6 +585,16 @@ fn render_scoring(trace: &[TracedEvent]) -> Vec<String> {
                 c.cue,
                 c.score,
             );
+            // The two halves behind the score, when there are any. A 0.45
+            // that was 0.25 relevance lifted by its neighbours and a 0.45
+            // that was a genuinely middling cue call for opposite fixes,
+            // and the combined number alone can't tell them apart.
+            // Omitted on traces written before the scorer was split, where
+            // both default to 0.0 and printing them would invent a
+            // judgment that was never made.
+            if c.relevance > 0.0 || c.reach > 0.0 {
+                line.push_str(&format!(" *(rel {:.2} · reach {:.2})*", c.relevance, c.reach));
+            }
             if !c.why.is_empty() {
                 line.push_str(&format!(" — {}", one_line(&c.why)));
             }
@@ -1034,6 +1044,8 @@ mod tests {
                     cue: "n019".to_string(),
                     from: "n018".to_string(),
                     via: EdgeType::Related,
+                    relevance: 0.9,
+                    reach: 0.0,
                     score: 0.9,
                     why: "open issue, nothing in the notebook addresses it".to_string(),
                 },
@@ -1041,6 +1053,8 @@ mod tests {
                     cue: "n017".to_string(),
                     from: "n018".to_string(),
                     via: EdgeType::EvidenceFor,
+                    relevance: 0.2,
+                    reach: 0.0,
                     score: 0.2,
                     why: "restates the lesson already filed under Q0".to_string(),
                 },

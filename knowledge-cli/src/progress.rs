@@ -10,13 +10,16 @@
 //! Piped output gets no observer at all, so a redirected run behaves exactly
 //! as it did before this existed.
 
-use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
 use console::style;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use knowledge_core::{DoneReason, Notebook, Question, SkipStage, TraceEvent};
+use knowledge_walk::eval::RunDisplay;
 use knowledge_walk::observer::{Phase, WalkObserver};
 
 /// Fast enough to read as motion, slow enough not to churn a remote
@@ -42,7 +45,11 @@ pub struct WalkProgress {
 struct Lines {
     /// The last round whose header was emitted, so each round announces
     /// itself once rather than once per cue opened.
-    round: Cell<usize>,
+    /// Atomic rather than `Cell` so `WalkProgress` is `Sync`, which it has
+    /// to be to sit behind the `Arc<dyn Fn + Send + Sync>` the LLM client
+    /// takes for its retry notices. Nothing here is contended — a walk is
+    /// single-threaded — so `Relaxed` is the whole ordering requirement.
+    round: AtomicUsize,
 }
 
 impl WalkProgress {
@@ -133,10 +140,10 @@ impl Lines {
 
     /// Announces a round the first time something inside it is reported.
     fn round_header(&self, round: usize) -> Vec<String> {
-        if self.round.get() == round {
+        if self.round.load(Ordering::Relaxed) == round {
             return Vec::new();
         }
-        self.round.set(round);
+        self.round.store(round, Ordering::Relaxed);
         vec![String::new(), format!("  {}", style(format!("round {round}")).bold())]
     }
 
@@ -271,6 +278,184 @@ impl WalkObserver for WalkProgress {
 /// pinned-line layout by scrolling the bars apart.
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Two pinned lines describing one run, for an eval with several in flight.
+///
+/// A header carrying the spinner and whatever the walk is waiting on, and a
+/// status line carrying what it has spent. Both are fixed height on
+/// purpose: a walk emits dozens of events, and a block that grew with them
+/// would push the other runs off the screen within a round.
+///
+/// Deliberately no bar on the status line. There is no meaningful total to
+/// fill against — the budget is a ceiling, not a target, and a walk that
+/// finishes early spends almost none of it. A bar filling here would mean
+/// the walk is running *out of room*, which reads as progress and is the
+/// opposite. The eval's own summary has a real total (runs completed) and
+/// gets a real bar; this doesn't.
+pub struct RunBlock {
+    multi: MultiProgress,
+    header: ProgressBar,
+    status: ProgressBar,
+    label: String,
+    questions: AtomicUsize,
+}
+
+impl RunBlock {
+    /// Inserts the block above `anchor`, which is the summary line the
+    /// blocks stack on top of.
+    fn new(multi: &MultiProgress, anchor: &ProgressBar, label: String) -> Self {
+        let header = multi.insert_before(anchor, ProgressBar::new_spinner());
+        header.set_style(
+            ProgressStyle::with_template("  {spinner:.cyan} {wide_msg}")
+                .expect("static template")
+                .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
+        );
+        header.enable_steady_tick(TICK);
+        header.set_message(label.clone());
+
+        let status = multi.insert_after(&header, ProgressBar::new_spinner());
+        status.set_style(
+            ProgressStyle::with_template("      {wide_msg}").expect("static template"),
+        );
+        status.set_message(style("starting…").dim().to_string());
+
+        Self {
+            multi: multi.clone(),
+            header,
+            status,
+            label,
+            questions: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_phase(&self, phase: &str) {
+        self.header.set_message(format!("{}  {}", self.label, style(phase).dim()));
+    }
+}
+
+/// Releasing the block is the destructor, not a method, so a run that ends
+/// by returning an error frees its two lines exactly as one that succeeds
+/// does. A `finish()` call would have to be repeated on every path out.
+impl Drop for RunBlock {
+    fn drop(&mut self) {
+        self.multi.remove(&self.status);
+        self.multi.remove(&self.header);
+    }
+}
+
+impl WalkObserver for RunBlock {
+    fn planned(&self, questions: &[Question]) {
+        self.questions.store(questions.len(), Ordering::Relaxed);
+    }
+
+    fn phase_start(&self, phase: &Phase) {
+        self.set_phase(&format!("{}…", phase.describe()));
+    }
+
+    fn recorded(&self, _event: &TraceEvent, nb: &Notebook) {
+        let answered = nb.questions.iter().filter(|q| q.answered).count();
+        let total = nb.questions.len().max(self.questions.load(Ordering::Relaxed));
+        self.status.set_message(
+            style(format!(
+                "round {}/{} · opens {}/{} · descents {}/{} · {answered} of {total} answered",
+                nb.spent.rounds,
+                nb.budget.max_rounds,
+                nb.spent.opens,
+                nb.budget.max_opens,
+                nb.spent.descents,
+                nb.budget.max_descents,
+            ))
+            .dim()
+            .to_string(),
+        );
+    }
+
+    fn warn(&self, message: &str) {
+        // Above the pinned blocks rather than into one of them: a warning
+        // outlives the run that raised it, and this block is about to be
+        // taken down.
+        let _ = self.multi.println(format!("  {} {} {message}", style("!").yellow(), self.label));
+    }
+}
+
+/// Owns the stack of `RunBlock`s and the summary line beneath them.
+pub struct BlockDisplay {
+    multi: MultiProgress,
+    summary: ProgressBar,
+    /// Labels stashed by the harness's `run_started`, claimed by the
+    /// target's `observer_for`.
+    ///
+    /// Those two calls happen back to back with no `.await` between them
+    /// (see `knowledge_eval::modes::run`), and the whole eval runs on one
+    /// task, so nothing can interleave and the queue is exact rather than
+    /// merely likely.
+    pending: Mutex<VecDeque<String>>,
+}
+
+impl BlockDisplay {
+    /// `None` when stderr isn't a terminal — a piped eval prints its
+    /// tables and its warnings and nothing else.
+    pub fn new(total: usize) -> Option<Self> {
+        if !io::stderr().is_terminal() {
+            return None;
+        }
+        let multi = MultiProgress::new();
+        let summary = multi.add(ProgressBar::new(total as u64));
+        summary.set_style(
+            ProgressStyle::with_template("  {bar:24} {pos}/{len} {wide_msg}")
+                .expect("static template")
+                .progress_chars("█▉░"),
+        );
+        Some(Self { multi, summary, pending: Mutex::new(VecDeque::new()) })
+    }
+
+    /// Records the label the next block should carry.
+    pub fn expect_run(&self, label: String) {
+        self.pending.lock().expect("not poisoned").push_back(label);
+    }
+
+    pub fn set_summary(&self, done: usize, message: String) {
+        self.summary.set_position(done as u64);
+        self.summary.set_message(message);
+    }
+
+    /// Prints above the pinned blocks.
+    pub fn note(&self, line: String) {
+        let _ = self.multi.println(line);
+    }
+
+    /// A sink for the LLM client's retry notices.
+    ///
+    /// Owns a cloned `MultiProgress` rather than borrowing the display,
+    /// because the notice comes from inside knowledge-agent, several
+    /// frames below anything that could hold a reference to this. Cloning
+    /// a `MultiProgress` shares the same underlying terminal state, so
+    /// printing through it still can't land mid-redraw.
+    pub fn notice_sink(&self) -> knowledge_agent::NoticeSink {
+        let multi = self.multi.clone();
+        std::sync::Arc::new(move |message: &str| {
+            let _ = multi.println(format!("  {} {message}", style("!").yellow()));
+        })
+    }
+
+    pub fn finish(&self) {
+        self.summary.finish_and_clear();
+    }
+}
+
+impl RunDisplay for BlockDisplay {
+    fn observer_for(&self, case_id: &str) -> Box<dyn WalkObserver + '_> {
+        let label = self
+            .pending
+            .lock()
+            .expect("not poisoned")
+            .pop_front()
+            // A target that runs without the harness announcing it first
+            // still gets a usable block rather than a panic.
+            .unwrap_or_else(|| style(case_id).bold().to_string());
+        Box::new(RunBlock::new(&self.multi, &self.summary, label))
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +593,8 @@ mod tests {
                     cue: "n018".to_string(),
                     from: "n017".to_string(),
                     via: EdgeType::Related,
+                    relevance: 0.9,
+                    reach: 0.0,
                     score: 0.9,
                     why: String::new(),
                 },
@@ -415,6 +602,8 @@ mod tests {
                     cue: "n019".to_string(),
                     from: "n017".to_string(),
                     via: EdgeType::Related,
+                    relevance: 0.1,
+                    reach: 0.0,
                     score: 0.1,
                     why: String::new(),
                 },

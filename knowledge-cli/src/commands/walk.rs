@@ -10,41 +10,13 @@ use knowledge_core::notebook::{Budget, Env};
 use knowledge_core::render::{self, CueIndexOptions};
 use knowledge_core::{Actor, EdgeProposal, EdgeType, Knowledge, TraceEvent};
 use knowledge_walk::commands::walk::walk_with;
-use knowledge_walk::llm::HttpJudge;
+use knowledge_walk::llm::{HttpJudge, PROMPT_VERSION};
+use knowledge_walk::observer::WalkObserver;
 
-use crate::cli::{CONDITIONAL_FLOOR, MinRounds, WalkArgs};
+use crate::cli::WalkArgs;
 use crate::commands::accept_edge_proposal::{classify, Classification};
 use crate::interactive::prompt;
 use crate::progress::WalkProgress;
-
-/// Bumped whenever a judge prompt changes shape. Traces carry this in
-/// `Env`, and aggregates over a mix of versions are meaningless.
-///
-/// * v2 — store-grounded planner, per-question coverage in the view,
-///   extract's don't-repeat-yourself rule.
-/// * v3 — the store sample demoted to vocabulary-only (v2's planner wrote
-///   questions about whatever was in the sample), and anchors made to name
-///   the question they serve.
-/// * v4-reachability — the scorer is given each candidate's claim (it saw
-///   only ids and edge labels before) and a count of that candidate's
-///   unopened neighbours, and told to score a route as well as a
-///   destination.
-/// * v5-reachability — adds each candidate's kind/status to the listing,
-///   and requires a one-sentence `why` per score, recorded in the trace.
-/// * v6-reachability — the candidate id leads its listing entry and is
-///   labelled (v5 opened with the cue it was reached from, and the judge
-///   returned that one), and the planner must ask one question about
-///   current state so a walk doesn't stop at the diagnosis.
-/// * v7-reachability — the planner marks its current-state question so
-///   walk() can check the provenance of what answers it, and extract is
-///   told that scope caveats and non-answers are not findings.
-///
-/// That last one is named rather than numbered on purpose. The
-/// `score-prompt-v4` branch forked from v3 and has its own v4..v6 meaning
-/// entirely different things, so a trace tagged plain "v4" would not say
-/// which of the two experiments produced it — which is the whole reason
-/// `Env` carries this field.
-const PROMPT_VERSION: &str = "v7-reachability";
 
 const EDGE_TYPES: [EdgeType; 9] = [
     EdgeType::Supersedes,
@@ -85,14 +57,9 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
         store_cue_count: cues.len(),
         store_index_hash,
     };
-    let (min_rounds, require_progress) = match args.min_rounds {
-        MinRounds::Fixed(n) => (n, false),
-        MinRounds::Conditional => (CONDITIONAL_FLOOR, true),
-    };
+    let (min_rounds, require_progress) = args.min_rounds.resolve(args.max_rounds);
     let budget = Budget {
-        // Clamped: a floor above max_rounds would mean the agent is never
-        // asked at all and every walk ends on Budget.
-        min_rounds: min_rounds.min(args.max_rounds),
+        min_rounds,
         require_progress,
         max_rounds: args.max_rounds,
         beam_width: args.beam_width,
@@ -106,8 +73,18 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
     // else. The two arms differ only in who's watching.
     let nb = match WalkProgress::new() {
         Some(progress) => {
+            // `Arc` so the retry notices from inside the LLM client can
+            // reach the same display the walk is drawing into. Without it a
+            // "rate limited, waiting 20s" would `eprintln!` straight over
+            // whichever pinned line was mid-redraw.
+            let progress = std::sync::Arc::new(progress);
+            let judge = {
+                let sink = std::sync::Arc::clone(&progress);
+                judge.with_notices(std::sync::Arc::new(move |m: &str| sink.warn(m)))
+            };
             let result =
-                walk_with(root, args.task.clone(), budget, &judge, env, args.dive, &progress).await;
+                walk_with(root, args.task.clone(), budget, &judge, env, args.dive, &*progress)
+                    .await;
             // Before unwrapping the error: a failed walk still has to take
             // its pinned lines down, or the message prints under a spinner
             // that never stops.

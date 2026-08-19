@@ -1,4 +1,4 @@
-use knowledge_core::notebook::{Budget, Candidate, DoneReason, Entry, Question};
+use knowledge_core::notebook::{Budget, DoneReason, Entry, Question};
 
 /// The walk's error type is just the agent transport's — a rename at the
 /// source, not a distinct concept. Kept as `JudgeError` here (rather than
@@ -113,9 +113,33 @@ pub struct ExamineDecision {
     pub findings: Vec<ExaminedFinding>,
 }
 
+/// One candidate as the judge assessed it — two independent judgments, not
+/// a verdict.
+///
+/// The verdict is `walk()`'s. How much a promising neighbourhood is worth
+/// depends on how far along the walk is, and the judge is deliberately not
+/// told: early on, following a thin cue toward something unknown is a good
+/// bet, and after four rounds with every question answered it is wandering.
+/// A judge asked to weigh that itself would be guessing at state it can't
+/// see, and its answer would be a single number with the reasoning already
+/// dissolved into it.
+///
+/// `from` and `via` aren't here because the judge doesn't get to say — the
+/// walk knows which edge it offered this candidate along, and taking the
+/// judge's word for it is how a hallucinated provenance gets into a trace.
+#[derive(Debug, Clone)]
+pub struct CandidateAssessment {
+    pub cue: String,
+    /// This cue's own claim against the open questions. 0.0-1.0.
+    pub relevance: f32,
+    /// What its unvisited neighbours might offer. 0.0-1.0.
+    pub reach: f32,
+    pub why: String,
+}
+
 pub struct ScoreDecision {
-    /// Every candidate that was scored, in judged order.
-    pub candidates: Vec<Candidate>,
+    /// Every candidate that was assessed, in judged order.
+    pub candidates: Vec<CandidateAssessment>,
     /// The subset of `candidates` (by cue id) that made it into the next
     /// frontier, i.e. within `Budget.beam_width`.
     pub taken: Vec<String>,
@@ -196,7 +220,7 @@ pub use mock::MockJudge;
 #[cfg(test)]
 mod mock {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
     /// A scripted `Judge` for deterministic tests: each method pops its
@@ -204,6 +228,13 @@ mod mock {
     /// message if the script runs out rather than hanging or guessing.
     #[derive(Default)]
     pub struct MockJudge {
+        /// How many judge calls have been made, of any kind.
+        ///
+        /// Exists so a test can assert `spent.llm_calls` against what
+        /// actually happened rather than against a number written by hand.
+        /// A hand-written expectation goes stale the moment a walk makes
+        /// one more call than it used to; this can't.
+        calls: Cell<usize>,
         /// Every candidate list `score_frontier` was handed, in order, so a
         /// test can assert on what walk() computed rather than only on what
         /// it did with the answer.
@@ -219,6 +250,15 @@ mod mock {
     impl MockJudge {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// Judge calls made so far, across every method.
+        pub fn calls(&self) -> usize {
+            self.calls.get()
+        }
+
+        fn called(&self) {
+            self.calls.set(self.calls.get() + 1);
         }
 
         pub fn push_plan(&mut self, questions: Vec<Question>) -> &mut Self {
@@ -258,6 +298,7 @@ mod mock {
             _task: &str,
             _store_sample: &str,
         ) -> Result<Vec<Question>, JudgeError> {
+            self.called();
             Ok(self
                 .plan
                 .borrow_mut()
@@ -272,6 +313,7 @@ mod mock {
             _cue_index: &str,
             _budget: &Budget,
         ) -> Result<AnchorDecision, JudgeError> {
+            self.called();
             Ok(self
                 .select_anchors
                 .borrow_mut()
@@ -280,6 +322,7 @@ mod mock {
         }
 
         async fn extract(&self, _view: &str, _cue_md: &str) -> Result<ExtractDecision, JudgeError> {
+            self.called();
             Ok(self
                 .extract
                 .borrow_mut()
@@ -293,6 +336,7 @@ mod mock {
             candidates: &[FrontierCandidate],
             _budget: &Budget,
         ) -> Result<ScoreDecision, JudgeError> {
+            self.called();
             self.seen_candidates.borrow_mut().push(candidates.to_vec());
             Ok(self
                 .score_frontier
@@ -302,6 +346,7 @@ mod mock {
         }
 
         async fn check_done(&self, _view: &str) -> Result<DoneDecision, JudgeError> {
+            self.called();
             Ok(self
                 .check_done
                 .borrow_mut()
@@ -316,6 +361,7 @@ mod mock {
             _source_text: &str,
             _descend_why: &str,
         ) -> Result<ExamineDecision, JudgeError> {
+            self.called();
             Ok(self
                 .examine_source
                 .borrow_mut()

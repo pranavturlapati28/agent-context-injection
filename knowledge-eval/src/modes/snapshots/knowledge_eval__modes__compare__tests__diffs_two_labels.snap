@@ -1,0 +1,13 @@
+---
+source: src/modes/compare.rs
+expression: "crate::table::render_all(&tables, crate::table::Layout::Table)"
+---
+## Cases — baseline → score-fix-v2
+
+|:-|:-|:-|
+|**case**|**recall**|**opens**|
+|-|-|-|
+|clicks|0.50 → 0.75 (+0.25)|6|
+|latency|1.00 → —|4 → —|
+|timeouts|— → 0.25|— → 9|
+|-|-|-|

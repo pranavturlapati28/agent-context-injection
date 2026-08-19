@@ -118,6 +118,15 @@ pub async fn main() {
                 eprintln!("Walk failed: {e}");
             }
         }
+        Commands::Eval(args) => {
+            let config = Config::resolve(None);
+            // `{e:#}` rather than `{e}`: anyhow's alternate form prints the
+            // context chain, and "reporting on label \"baseline\": no eval
+            // label ..." is the whole diagnosis on one line.
+            if let Err(e) = commands::eval::eval_cmd(&config.root, args).await {
+                eprintln!("Eval failed: {e:#}");
+            }
+        }
         Commands::ListEdgeProposals => {
             let config = Config::resolve(None);
             match commands::list_edge_proposals::list_edge_proposals(&config.root) {

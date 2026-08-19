@@ -190,6 +190,36 @@ pub struct Candidate {
     /// Which cue the edge led from.
     pub from: String,
     pub via: EdgeType,
+
+    /// How much this cue's own claim bears on the open questions, as the
+    /// judge assessed it. 0.0-1.0.
+    ///
+    /// Recorded separately from `score` because they answer different
+    /// questions and a single number let them be confused: a candidate
+    /// could be justified entirely on where it might lead, with its own
+    /// thin relevance never stated. Written down, "relevance 0.2" on a
+    /// tombstone cue is a claim that has to be defended.
+    #[serde(default)]
+    pub relevance: f32,
+
+    /// What this cue's unvisited neighbours might offer. 0.0-1.0.
+    ///
+    /// A bonus on top of `relevance`, never a substitute for it — see
+    /// `score`.
+    #[serde(default)]
+    pub reach: f32,
+
+    /// The combined, comparable number the beam ranks on.
+    ///
+    /// Computed by `walk()` rather than returned by the judge:
+    /// `relevance * (1 + reach_weight * reach)`, where `reach_weight`
+    /// decays as the notebook fills. Multiplicative so relevance gates —
+    /// a candidate the walk has no reason to read cannot climb on the
+    /// promise of its neighbours alone.
+    ///
+    /// Both traces written before the split and judges that supply only a
+    /// score leave `relevance` and `reach` at 0.0; this field is the one
+    /// that has always meant the same thing.
     pub score: f32,
     /// The judge's stated reason for the score, in its own words.
     ///

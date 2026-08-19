@@ -8,3 +8,13 @@ knowledge-core = { path = "../knowledge-core" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
+# `time` only — for the backoff between retries. Must be tokio's sleep
+# rather than std's: blocking the runtime thread would stall whatever else
+# the embedding binary is driving, and a rate-limited walk should yield the
+# thread, not hold it.
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+# The retry loop is the thing worth proving actually loops, and that needs a
+# server to be rate-limited by. A stub on localhost, never the network.
+tokio = { version = "1", features = ["rt", "macros", "time"] }

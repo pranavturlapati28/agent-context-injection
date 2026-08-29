@@ -80,7 +80,8 @@ pub enum Mutation {
         id: String,
         a: String,
         b: String,
-        walk_id: String,
+        /// `None` when the write-time linker made it rather than a walk.
+        walk_id: Option<String>,
     },
     DeleteEdgeProposal {
         id: String,

@@ -11,13 +11,13 @@ pub mod edge_proposal;
 
 
 pub use context::Context;
-pub use notebook::{Notebook, Question, Entry, Origin, TraceEvent, TracedEvent, SkipStage, DoneReason, similar};
+pub use notebook::{Anchors, Notebook, Question, Entry, Origin, TraceEvent, TracedEvent, SkipStage, DoneReason, similar};
 pub use cue::Cue;
 pub use edge::EdgeType;
 pub use knowledge::{Knowledge, Neighbor};
 pub use validation::ValidationError;
 pub use provider::{Provider, ProviderConfig};
-pub use edge_proposal::EdgeProposal;
+pub use edge_proposal::{EdgeProposal, Suggested};
 pub use log::{Actor, LogEntry, Mutation, LOG_SCHEMA_VERSION};
 
 #[cfg(test)]

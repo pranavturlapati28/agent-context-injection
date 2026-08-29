@@ -56,10 +56,6 @@ pub async fn run<E: Evaluable, O: EvalObserver>(
     opts: &RunOptions<'_>,
     observer: &O,
 ) -> Result<(Manifest, RunSummary)> {
-    if opts.runs == 0 {
-        bail!("--runs must be at least 1");
-    }
-
     // Parsed twice on purpose: once into `Value` to store verbatim in the
     // manifest, once into `E::Case` for the target. Going `Case -> Value`
     // instead would need `Case: Serialize`, and would store the target's
@@ -77,6 +73,40 @@ pub async fn run<E: Evaluable, O: EvalObserver>(
         let case: E::Case = serde_json::from_value(value.clone())
             .with_context(|| format!("case {i} in {}", opts.tasks.display()))?;
         cases.push((value, case));
+    }
+
+    run_cases(target, cfg, opts, cases, observer).await
+}
+
+/// [`run`], with the cases supplied rather than read from `opts.tasks`.
+///
+/// Exists because one line in a task file does not always mean one case. A
+/// target may expand an entry into a grid — the judge turns one task into
+/// four context arms plus a rubric pass — and each of those has to reach the
+/// manifest as its own case if it is to get its own run numbering, its own
+/// resume after a failure, and a row a `compare` can match on.
+///
+/// Deliberately target-agnostic: this knows nothing about arms, only that
+/// cases can come from somewhere other than a file. `opts.tasks` is still
+/// read for the warning below, which names the file a differing definition
+/// came from.
+///
+/// Each case is supplied as the pair the manifest needs — the `Value` stored
+/// verbatim, and the parsed `E::Case` handed to the target. A caller that
+/// expands is responsible for the `Value` describing the case that actually
+/// ran, not the file line it grew from.
+pub async fn run_cases<E: Evaluable, O: EvalObserver>(
+    target: &E,
+    cfg: &E::Config,
+    opts: &RunOptions<'_>,
+    cases: Vec<(serde_json::Value, E::Case)>,
+    observer: &O,
+) -> Result<(Manifest, RunSummary)> {
+    if opts.runs == 0 {
+        bail!("--runs must be at least 1");
+    }
+    if cases.is_empty() {
+        bail!("no cases to run");
     }
 
     let mut manifest = if Manifest::exists(opts.root, opts.label) {

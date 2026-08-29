@@ -39,6 +39,29 @@ pub struct Env {
     pub store_index_hash: String,
 }
 
+/// Where a walk's starting points come from.
+///
+/// Lives in core rather than in `knowledge-walk` because both ends need it:
+/// `WalkConfig` serializes it into the eval manifest, and the CLI parses it
+/// as a flag. That is the same reason `Budget` and `Question` are here.
+/// Deriving `ValueEnum` beside `Serialize` keeps one type doing both jobs —
+/// a second enum owned by the CLI would need a mapping, and a mapping is
+/// where the two spellings drift apart.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "lower")]
+pub enum Anchors {
+    /// Every cue in the store. Cannot miss one, and costs a prompt that
+    /// grows with the store.
+    #[default]
+    Agentic,
+    /// A retrieved shortlist. Bounded prompt, at the cost that a cue
+    /// outside the shortlist is unreachable for the whole run unless
+    /// traversal happens to pass through it — the walk never returns to
+    /// search for more starting points.
+    Ml,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Budget {
     pub max_rounds: usize,
@@ -67,6 +90,37 @@ pub struct Budget {
     /// to mean a bad first anchor as a finished walk.
     #[serde(default)]
     pub require_progress: bool,
+
+    /// How many cues the anchoring step is shown — the `--k` flag.
+    ///
+    /// Only meaningful under `Anchors::Ml`; showing the whole store is
+    /// unbounded by definition. Lives on `Budget` rather than on whatever
+    /// does the retrieving so that it is *recorded*: it rides into the
+    /// notebook and, through `WalkConfig`, into the eval manifest, which is
+    /// what lets a sweep over it be compared afterwards rather than
+    /// remembered.
+    ///
+    /// It is the walk's recall ceiling. A cue outside this many candidates
+    /// is reachable only if traversal happens to pass through it, and for a
+    /// cue with no edges not even then.
+    #[serde(default = "default_anchor_candidates")]
+    pub anchor_candidates: usize,
+
+    /// Cosine similarity a retrieved cue must reach — the `--min-similarity`
+    /// flag. `None` means no floor, which is the behaviour a top-k search
+    /// has by default.
+    ///
+    /// Recorded for the same reason as `anchor_candidates`: it changes what
+    /// the walk was allowed to see, and nothing in the artifact would
+    /// otherwise say so.
+    #[serde(default)]
+    pub anchor_min_similarity: Option<f32>,
+}
+
+/// Matches `SearchParams::candidates`, the per-query fusion depth — there is
+/// no point merging more queries' results than any one of them returned.
+pub fn default_anchor_candidates() -> usize {
+    25
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -393,7 +447,7 @@ mod tests {
     }
 
     fn budget() -> Budget {
-        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false }
+        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None }
     }
 
     fn nb(questions: usize) -> Notebook {

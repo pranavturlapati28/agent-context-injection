@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use knowledge_core::notebook::{Budget, Spent};
+use knowledge_core::notebook::{Anchors, Budget, Spent};
 use knowledge_core::{Actor, DoneReason, Knowledge, Notebook, TraceEvent};
 use knowledge_eval::table::{Cell, MISSING, Table};
 use knowledge_eval::Evaluable;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::walk::walk_with;
+use crate::retriever::{Retriever, WholeStore};
 use crate::llm::{HttpJudge, env_for};
 use crate::observer::WalkObserver;
 
@@ -46,6 +47,19 @@ pub struct WalkConfig {
     pub dive: bool,
     /// `None` means whatever the store was configured with at `init`.
     pub model: Option<String>,
+    /// Where this run's starting points came from.
+    ///
+    /// Recorded rather than merely passed, because it is the one knob whose
+    /// effect is invisible in the artifact: two runs of the same case under
+    /// the same budget produce notebooks that look alike whether the judge
+    /// chose from twenty candidates or four hundred. Without this in the
+    /// manifest, `compare` can show that two labels differ and never say
+    /// this was why.
+    ///
+    /// `#[serde(default)]` so manifests written before this existed still
+    /// load — and read as `Agentic`, which is what they were.
+    #[serde(default)]
+    pub anchors: Anchors,
 }
 
 /// What one walk is worth measuring, all derived from `Notebook.trace` and
@@ -399,7 +413,7 @@ pub fn cue_table(reports: &[WalkReport]) -> Table {
 ///
 /// Holds the judge and the observer for the whole eval, so nine runs share
 /// one client rather than reconstructing one per case.
-pub struct WalkTarget<'o> {
+pub struct WalkTarget<'o, R: Retriever = WholeStore> {
     root: PathBuf,
     /// `None` for a target built only to read artifacts back.
     ///
@@ -419,6 +433,13 @@ pub struct WalkTarget<'o> {
     /// `Evaluable` knows nothing about this: the harness calls `run_case`,
     /// and where its progress goes is entirely this target's business.
     observers: &'o dyn RunDisplay,
+    /// Supplies the shortlist when a case runs with `Anchors::Ml`.
+    ///
+    /// `None` for a target built without one, in which case `Ml` is an
+    /// error rather than a silent fall back to the whole store — the same
+    /// bargain `judge` makes above. A run that quietly measured the wrong
+    /// arm would poison the comparison it was made for.
+    retriever: Option<R>,
 }
 
 /// Supplies one `WalkObserver` per run, for a caller running several at
@@ -435,19 +456,44 @@ impl RunDisplay for () {
     }
 }
 
-impl<'o> WalkTarget<'o> {
+impl<'o> WalkTarget<'o, WholeStore> {
     /// A target that can run walks, reporting each into its own display.
+    ///
+    /// Anchors on the whole store; `WalkConfig::anchors` set to `Ml` will
+    /// be refused. Use `running_with` to supply a retriever.
     pub fn running(
         root: impl AsRef<Path>,
         judge: HttpJudge,
         observers: &'o dyn RunDisplay,
     ) -> Self {
-        Self { root: root.as_ref().to_path_buf(), judge: Some(judge), observers }
+        Self { root: root.as_ref().to_path_buf(), judge: Some(judge), observers, retriever: None }
     }
 
     /// A target that can only read back what earlier runs produced.
-    pub fn reporting(root: impl AsRef<Path>) -> WalkTarget<'static> {
-        WalkTarget { root: root.as_ref().to_path_buf(), judge: None, observers: &() }
+    pub fn reporting(root: impl AsRef<Path>) -> WalkTarget<'static, WholeStore> {
+        WalkTarget {
+            root: root.as_ref().to_path_buf(),
+            judge: None,
+            observers: &(),
+            retriever: None,
+        }
+    }
+}
+
+impl<'o, R: Retriever> WalkTarget<'o, R> {
+    /// A target that can run either arm.
+    ///
+    /// `retriever` is an `Option` rather than a second constructor per mode
+    /// so one target can serve a mixed set of cases — and so a sweep that
+    /// varies `anchors` across a single label is a config change rather
+    /// than a rebuild.
+    pub fn running_with(
+        root: impl AsRef<Path>,
+        judge: HttpJudge,
+        observers: &'o dyn RunDisplay,
+        retriever: Option<R>,
+    ) -> Self {
+        Self { root: root.as_ref().to_path_buf(), judge: Some(judge), observers, retriever }
     }
 
     fn open(&self) -> Result<Knowledge> {
@@ -456,7 +502,7 @@ impl<'o> WalkTarget<'o> {
     }
 }
 
-impl Evaluable for WalkTarget<'_> {
+impl<R: Retriever> Evaluable for WalkTarget<'_, R> {
     type Case = WalkCase;
     type Config = WalkConfig;
     type RunStats = RunStats;
@@ -492,16 +538,41 @@ impl Evaluable for WalkTarget<'_> {
         // function, success or failure, which is what frees the block it
         // was drawing into for the next run.
         let observer = self.observers.observer_for(&case.id);
-        let nb = walk_with(
-            &self.root,
-            case.task.clone(),
-            cfg.budget,
-            judge,
-            env,
-            cfg.dive,
-            &observer.as_ref(),
-        )
-        .await
+        // The two arms differ only in which retriever is handed over, but
+        // they are different types, so this cannot collapse into one call
+        // without boxing a future that nothing else needs boxed.
+        let nb = match cfg.anchors {
+            Anchors::Agentic => {
+                walk_with(
+                    &self.root,
+                    case.task.clone(),
+                    cfg.budget,
+                    judge,
+                    env,
+                    cfg.dive,
+                    &WholeStore,
+                    &observer.as_ref(),
+                )
+                .await
+            }
+            Anchors::Ml => {
+                let retriever = self.retriever.as_ref().context(
+                    "this eval target was built without a retriever and can't run \
+                     --anchors ml",
+                )?;
+                walk_with(
+                    &self.root,
+                    case.task.clone(),
+                    cfg.budget,
+                    judge,
+                    env,
+                    cfg.dive,
+                    retriever,
+                    &observer.as_ref(),
+                )
+                .await
+            }
+        }
         .with_context(|| format!("walking case {:?}", case.id))?;
 
         // The artifact the manifest will index. Saved through the same path
@@ -552,6 +623,8 @@ mod tests {
             max_descents: 2,
             min_rounds: 2,
             require_progress: true,
+            anchor_candidates: 25,
+            anchor_min_similarity: None,
         }
     }
 

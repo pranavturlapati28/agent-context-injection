@@ -1,0 +1,43 @@
+[package]
+name = "knowledge-judge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# `Arm` and `JudgeType` are CLI flag values and derive `ValueEnum` here, the
+# same coupling `knowledge-core` already accepts for `Status`/`Kind`/
+# `Anchors`. A second enum owned by the CLI would need a mapping, and a
+# mapping is where the two spellings drift apart — which for an arm name
+# means a case id that no `compare` can match on.
+clap.workspace = true
+# For `buffer_unordered` in the judging phase — bounded concurrency on one
+# task, the same shape the harness uses for runs.
+futures-util.workspace = true
+knowledge-agent.workspace = true
+knowledge-core.workspace = true
+knowledge-eval.workspace = true
+# The judge runs a walk before it does anything else — every arm is defined
+# relative to what the walk found, including the two that don't use it.
+knowledge-walk.workspace = true
+serde.workspace = true
+# For the blind reviewer's shuffle. A hash of the patch id is a permutation
+# that is uncorrelated with arm order and identical on every re-run — which
+# is what an experiment wants, where a genuinely random shuffle would make
+# the ranking pass unreproducible.
+sha2.workspace = true
+# A real dependency, not just a test one: the agent's checkout is a temp
+# directory whose Drop is what deletes it, so cleanup is the type's job
+# rather than a step someone has to remember on every error path.
+tempfile.workspace = true
+# `process` to drive the coding agent, `time` to put a deadline on it. An
+# agent that hangs would otherwise hold a grid slot until the eval is killed.
+tokio = { workspace = true, features = ["process", "time"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true
+# Only the target tests need a runtime to drive the traits' async fns; the
+# lib itself never constructs one.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }

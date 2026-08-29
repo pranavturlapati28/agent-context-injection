@@ -12,6 +12,7 @@ use knowledge_core::{
 
 use crate::judge::{DoneDecision, FrontierCandidate, Judge};
 use crate::observer::{Phase, WalkObserver};
+use crate::retriever::{Retriever, WholeStore};
 use crate::view::summary;
 
 /// How many real claims `plan` is shown from the store. Enough to make the
@@ -270,19 +271,20 @@ pub async fn walk<J: Judge>(
     env: Env,
     dive: bool,
 ) -> anyhow::Result<Notebook> {
-    walk_with(root, task, budget, judge, env, dive, &()).await
+    walk_with(root, task, budget, judge, env, dive, &WholeStore, &()).await
 }
 
 /// `walk()` with someone watching — see `crate::observer::WalkObserver`.
 /// Identical in every other respect; the observer is told what's happening
 /// and cannot influence it.
-pub async fn walk_with<J: Judge, O: WalkObserver>(
+pub async fn walk_with<J: Judge, R: Retriever, O: WalkObserver>(
     root: &Path,
     task: String,
     budget: Budget,
     judge: &J,
     env: Env,
     dive: bool,
+    retriever: &R,
     observer: &O,
 ) -> anyhow::Result<Notebook> {
     let knowledge = Knowledge::open(root, Actor::Walker)?;
@@ -330,7 +332,34 @@ pub async fn walk_with<J: Judge, O: WalkObserver>(
     let by_id: HashMap<&str, &knowledge_core::Cue> =
         cues.iter().map(|c| (c.id.as_str(), c)).collect();
 
-    let index_text = render::cue_index(&cues, &CueIndexOptions::default());
+    // Which cues `select_anchors` is allowed to choose from — every cue in
+    // the store under `WholeStore`, a retrieved shortlist otherwise.
+    //
+    // Deliberately outside `phase_start`: that counts an LLM call, and
+    // retrieval isn't one. Counting it would inflate `spent.llm_calls` by
+    // one per run, which is the direction nobody double-checks a cost
+    // number in.
+    //
+    // An id that no longer resolves is dropped rather than fatal. A
+    // retriever may be consulting an index that lags the cue files, and a
+    // stale row there should cost one candidate, not the whole walk —
+    // `known_ids` enforces the same rule on the judge's picks below.
+    let candidate_ids =
+        retriever.candidates(&nb.task, &nb.questions, &cues, (&nb.budget).into()).await?;
+    // Narrowed through the options, with the *whole* store still passed in.
+    // Handing over a pre-filtered slice instead would list the same cues but
+    // resolve every edge leaving the shortlist as `(?)`, stripping the
+    // listing of the one thing that says where an anchor leads — and doing
+    // it in proportion to how much the shortlist narrowed, so it would be
+    // near-total exactly where retrieval is worth having.
+    //
+    // An id that no longer resolves is simply not listed, which is the same
+    // outcome the old lookup gave it.
+    let opts = CueIndexOptions {
+        only: Some(candidate_ids.into_iter().collect()),
+        ..CueIndexOptions::default()
+    };
+    let index_text = render::cue_index(&cues, &opts);
     let anchors = {
         nb.phase_start(&Phase::Anchoring);
         let chosen =
@@ -967,7 +996,7 @@ mod tests {
     }
 
     fn budget(max_rounds: usize) -> Budget {
-        Budget { max_rounds, beam_width: 2, max_opens: 10, max_descents: 5, min_rounds: 0, require_progress: false }
+        Budget { max_rounds, beam_width: 2, max_opens: 10, max_descents: 5, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None }
     }
 
     fn env() -> Env {
@@ -2166,7 +2195,7 @@ mod tests {
         judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
 
         let seen = Recorder::default();
-        let nb = walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &seen)
+        let nb = walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &WholeStore, &seen)
             .await
             .unwrap();
 
@@ -2219,7 +2248,7 @@ mod tests {
         judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
 
         let seen = Recorder::default();
-        walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &seen).await.unwrap();
+        walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &WholeStore, &seen).await.unwrap();
 
         // A display redraws a line in place; a stray eprintln! lands in the
         // middle of it. Every message the walk emits has to be routable.
@@ -2485,7 +2514,7 @@ mod tests {
         judge.push_done(DoneDecision { done: true, reason: Some(DoneReason::Answered) });
 
         let seen = Recorder::default();
-        let nb = walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &seen)
+        let nb = walk_with(&root, "task".to_string(), budget(5), &judge, env(), false, &WholeStore, &seen)
             .await
             .unwrap();
 

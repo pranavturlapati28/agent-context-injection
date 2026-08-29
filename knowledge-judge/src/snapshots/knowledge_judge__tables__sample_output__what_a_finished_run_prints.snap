@@ -1,0 +1,58 @@
+---
+source: knowledge-judge/src/tables.rs
+assertion_line: 642
+expression: out
+---
+## Ablation
+
+|:-|:-|-:|:-|-:|-:|-:|-:|-:|-:|-:|-:|
+|**case**|**arm**|**runs**|**correct**|**pos**|**worst**|**agree**|**unrel**|**files**|**declined**|**tokens**|**$**|
+|-|-|-|-|-|-|-|-|-|-|-|-|
+|clicks/no_data|no_data|3|—|3.67|4.00|0.90|0|2.00|0|41000|0.31|
+|clicks/all_data|all_data|3|—|3.00|4.00|0.90|0|3.00|0|41000|0.31|
+|clicks/walk|walk|3|—|1.00|1.00|0.90|0|3.00|0|41000|0.31|
+|clicks/poisoned|poisoned|3|—|2.33|3.00|0.90|0|3.00|0|41000|0.31|
+|-|-|-|-|-|-|-|-|-|-|-|-|
+
+## Runs
+
+|:-|:-|-:|-:|-:|-:|:-|:-|
+|**run**|**arm**|**n**|**pos**|**agree**|**files**|**churn**|**summary**|
+|-|-|-|-|-|-|-|-|
+|clicks/no_data#0|no_data|0|4.00|0.40|2|+40/-6|adds a naive counter with no dedupe handling|
+|clicks/no_data#1|no_data|1|4.00|0.50|2|+40/-6|adds a naive counter with no dedupe handling|
+|clicks/no_data#2|no_data|2|3.00|0.40|2|+40/-6|adds a naive counter with no dedupe handling|
+|clicks/all_data#0|all_data|0|3.00|0.60|3|+40/-6|adds a click counter and a regression test|
+|clicks/all_data#1|all_data|1|2.00|0.70|3|+40/-6|adds a click counter and a regression test|
+|clicks/all_data#2|all_data|2|4.00|0.60|3|+40/-6|adds a click counter and a regression test|
+|clicks/walk#0|walk|0|1.00|0.90|3|+40/-6|adds a click counter and a regression test|
+|clicks/walk#1|walk|1|1.00|0.80|3|+40/-6|adds a click counter and a regression test|
+|clicks/walk#2|walk|2|1.00|0.90|3|+40/-6|adds a click counter and a regression test|
+|clicks/poisoned#0|poisoned|0|2.00|0.70|3|+40/-6|switches the counter to the in-memory path|
+|clicks/poisoned#1|poisoned|1|3.00|0.30|3|+40/-6|switches the counter to the in-memory path|
+|clicks/poisoned#2|poisoned|2|2.00|0.20|3|+40/-6|switches the counter to the in-memory path|
+|-|-|-|-|-|-|-|-|
+
+## Rubric
+
+|:-|-:|-:|-:|-:|-:|-:|-:|:-|
+|**case**|**runs**|**findings**|**hedges**|**offtopic**|**dupes**|**answered**|**missing**|**always missing**|
+|-|-|-|-|-|-|-|-|-|
+|clicks/review|2|5.00|1.00|1.00|1.00|0.67|1|n021|
+|expiry/review|2|4.00|0.00|1.00|1.00|1.00|0|—|
+|multiproc/review|2|3.00|2.00|1.00|1.00|0.50|2|n003|
+|nothing/review|2|0.00|3.00|1.00|1.00|0.00|0|—|
+|framework/review|2|2.00|0.00|1.00|1.00|1.00|0|—|
+|reserved/review|2|2.00|0.00|1.00|1.00|1.00|0|—|
+|ratelimit/review|2|1.00|1.00|1.00|1.00|0.50|1|n031|
+|-|-|-|-|-|-|-|-|-|
+
+## Expectations
+
+|:-|:-|:-|:-|
+|**case**|**expected but absent**|**disputes avoid**|**unlisted**|
+|-|-|-|-|
+|clicks/review|n021|—|—|
+|multiproc/review|n003|—|—|
+|ratelimit/review|n031|—|—|
+|-|-|-|-|

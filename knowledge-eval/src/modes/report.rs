@@ -56,7 +56,20 @@ pub fn reports_from<E: Evaluable, O: EvalObserver>(
         };
 
         let mut stats = Vec::new();
+        // One artifact is one run. A manifest can hold two rows pointing at
+        // the same artifact when a target assigns its own storage slot and a
+        // partial failure lets the two numberings drift — reading it twice
+        // would double-count that run in every mean it lands in.
+        let mut seen: Vec<&str> = Vec::new();
         for run in manifest.runs_for(case_id) {
+            if seen.contains(&run.artifact_id.as_str()) {
+                observer.warn(&format!(
+                    "{case_id}: two runs point at artifact {} — counting it once",
+                    run.artifact_id
+                ));
+                continue;
+            }
+            seen.push(&run.artifact_id);
             match target.stats_for(&run.artifact_id) {
                 Ok(s) => stats.push(s),
                 Err(e) => observer.warn(&format!(

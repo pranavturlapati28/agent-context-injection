@@ -63,10 +63,25 @@ pub async fn accept_edge_proposal(root: &Path, id: &str, ty: Option<EdgeType>) -
     let mut knowledge = Knowledge::open(root, Actor::Cli)?;
     let proposal = knowledge.load_edge_proposal(id)?;
 
-    let (from, to, ty) = match ty {
+    let (from, to, ty) = match (ty, &proposal.suggested) {
         // The cheap override path — no network call at all.
-        Some(ty) => (proposal.a.clone(), proposal.b.clone(), ty),
-        None => {
+        (Some(ty), _) => (proposal.a.clone(), proposal.b.clone(), ty),
+        // Already classified when it was filed, by the write-time linker.
+        // Re-asking would pay twice for one answer and could get a different
+        // one, which would make the listing the reviewer decided from a
+        // description of an edge other than the one written.
+        //
+        // `from` is validated against the pair here rather than trusted from
+        // the file: it was checked before the proposal was written, but a
+        // proposal is a durable artifact that can be hand-edited between then
+        // and now, and this is the last point before `link`.
+        (None, Some(s)) if s.from == proposal.a || s.from == proposal.b => {
+            let to =
+                if s.from == proposal.a { proposal.b.clone() } else { proposal.a.clone() };
+            println!("Accepting the linker's suggestion: {} --{}--> {to}", s.from, s.ty.label());
+            (s.from.clone(), to, s.ty)
+        }
+        _ => {
             let provider_cfg = knowledge.provider_config()?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,

@@ -4,7 +4,9 @@ mod commands;
 mod config;
 mod display;
 mod interactive;
+mod linker;
 mod progress;
+mod retrieve;
 use cli::{Cli, Commands};
 use crate::config::Config;
 
@@ -36,6 +38,35 @@ pub async fn main() {
             // --attach wizard runs, not after) — nothing more to do here.
             if let Err(e) = commands::add_cue::add_cue(&config.root, args).await {
                 eprintln!("Failed to add cue: {e}");
+            }
+        }
+        Commands::Reindex => {
+            let config = Config::resolve(None);
+            match knowledge_core::Knowledge::open(&config.root, knowledge_core::Actor::Cli)
+                .and_then(|k| k.list_cues())
+            {
+                Ok(cues) => {
+                    if let Some(result) = commands::index::reconcile(&config.root, &cues).await {
+                        // Unlike the walk path this always says something:
+                        // the command was run for no other purpose, so
+                        // "nothing to do" is the answer, not noise.
+                        match commands::index::describe(&result) {
+                            Some(line) => println!("{line}"),
+                            None => println!(
+                                "index already up to date ({} row{})",
+                                result.unchanged,
+                                if result.unchanged == 1 { "" } else { "s" }
+                            ),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("Failed to read cues: {e}"),
+            }
+        }
+        Commands::Search(args) => {
+            let config = Config::resolve(None);
+            if let Err(e) = commands::search::search(&config.root, args).await {
+                eprintln!("Search failed: {e}");
             }
         }
         Commands::UpdateCue(args) => {

@@ -6,6 +6,15 @@ use crate::cli::InitArgs;
 pub fn init(root: &PathBuf, args: &InitArgs) -> io::Result<()> {
     let knowledge = Knowledge::init(root, Actor::Cli)?;
 
+    // The rubric the judge scores notebooks against. Written here and
+    // lazily by the first `eval run judge`, both through one function so the
+    // two creation points can't drift into different defaults — and written
+    // as a plain file under `.knowledge/`, not into the gitignored
+    // `.config`, because it is the definition of a measurement and belongs
+    // somewhere a change to it shows up in a diff.
+    knowledge_judge::rubric::ensure(root)
+        .map_err(|e| io::Error::other(format!("writing the default rubric: {e}")))?;
+
     let Some(provider) = args.provider else {
         return Ok(());
     };

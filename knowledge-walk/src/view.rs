@@ -95,7 +95,7 @@ mod tests {
     }
 
     fn budget() -> Budget {
-        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false }
+        Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None }
     }
 
     fn entry(question_idx: usize, cue_id: &str, text: &str, stale: bool) -> knowledge_core::Entry {

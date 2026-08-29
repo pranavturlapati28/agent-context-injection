@@ -1,0 +1,72 @@
+# One workspace, one `target/`, one lockfile.
+#
+# Before this, every crate had its own manifest and its own `target/`, which
+# meant each one rebuilt the whole graph beneath it independently — candle,
+# LanceDB and Arrow were compiled into `knowledge-embed/target/`,
+# `knowledge-cli/target/`, and would have landed in `knowledge-walk/target/`
+# too the moment walk grew an edge to embed. That made a cross-crate
+# dependency cost gigabytes and a cold compile rather than a line in a
+# manifest, which is the wrong thing for the layering to be decided by.
+[workspace]
+resolver = "3"
+
+# Listed bottom-up, so the layering is legible here rather than only in the
+# dependency lines: core is the leaf everything sits on, embed and agent sit
+# on core alone, walk sits on agent and eval, judge sits on walk, and the CLI
+# is the composition root where all of them meet.
+members = [
+    "knowledge-core",
+    "knowledge-agent",
+    "knowledge-embed",
+    "knowledge-eval",
+    "knowledge-walk",
+    "knowledge-judge",
+    "knowledge-cli",
+]
+
+# Both of these are inside the workspace directory but deliberately outside
+# the workspace, so they keep their own `target/` and lockfile. Cargo would
+# otherwise refuse to build either one — a manifest under a workspace root
+# that isn't a member is an error, not a standalone crate.
+#
+# `context` is a standalone axum server that nothing here imports; it's
+# slated for removal.
+#
+# `knowledge-gui/src-tauri` is edition 2021 and Tauri v1, which expects its
+# binary under `src-tauri/target/`. A workspace moves it to the shared root
+# and `tauri build` stops finding it. Worth folding in when the GUI is
+# actually built out; not worth the friction while it's a stub.
+exclude = [
+    "context",
+    "knowledge-gui/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Versions live here so the crates can't drift apart on a shared dependency.
+# Feature sets deliberately do not: a member adds what it needs on top with
+# `features = [...]`, since features are additive and a union declared here
+# would hand every crate the maximal set. `tokio` is the clearest case —
+# agent needs `time` in its lib, walk and cli need a runtime, and eval needs
+# one only in tests.
+[workspace.dependencies]
+knowledge-agent = { path = "knowledge-agent" }
+knowledge-core = { path = "knowledge-core" }
+knowledge-embed = { path = "knowledge-embed" }
+knowledge-eval = { path = "knowledge-eval" }
+knowledge-judge = { path = "knowledge-judge" }
+knowledge-walk = { path = "knowledge-walk" }
+
+anyhow = "1.0"
+chrono = "0.4.45"
+clap = { version = "4.6.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11.0"
+tokio = "1"
+
+insta = "1"
+tempfile = "3.27.0"

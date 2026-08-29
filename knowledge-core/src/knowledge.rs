@@ -246,10 +246,23 @@ impl Knowledge {
             ));
         }
         self.validate(&cue)?;
-        let contents = serde_json::to_string_pretty(&cue)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, contents)?;
+        self.persist_cue(&cue)?;
         Ok(cue)
+    }
+
+    /// The bytes-to-disk half of `write_cue`, with no existence check and no
+    /// validation.
+    ///
+    /// Split out for exactly one caller: `link`'s rollback, which is
+    /// restoring a cue to a state that was already on disk and already
+    /// valid a moment earlier. Re-validating there would be asking whether
+    /// the *previous* state is legal, which is not a question a failed write
+    /// makes newly interesting — and a `no` would strand the store in the
+    /// half-written state the rollback exists to undo.
+    fn persist_cue(&self, cue: &Cue) -> io::Result<()> {
+        let contents = serde_json::to_string_pretty(cue)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::write(self.cue_path(&cue.id), contents)
     }
 
     pub fn load_cue(&self, id: &str) -> io::Result<Cue> {
@@ -376,6 +389,9 @@ impl Knowledge {
 
         let mut a = self.load_cue(from)?;
         let mut b = self.load_cue(to)?;
+        // Kept so the forward half can be undone if the inverse half is
+        // rejected — see the rollback below.
+        let a_before = a.clone();
 
         let to = to.to_string();
         let a_targets = a.edges.entry(ty).or_default();
@@ -389,8 +405,24 @@ impl Knowledge {
             b_targets.push(from.clone());
         }
 
+        // An edge is one thing with two halves, and only one of them can be
+        // written first. Validation can pass on the forward half and fail on
+        // the inverse — `check_supersedes_cardinality` caps `superseded_by`
+        // as well as `supersedes`, so linking a cue that supersedes one
+        // already superseded by something else fails on `to` alone. Without
+        // the rollback that left `from` holding a forward edge with no
+        // inverse: precisely the one-sided state this function exists to
+        // prevent, and unlogged besides, since the log line comes after.
+        //
+        // `a` is written before `b` is validated rather than validating both
+        // up front, because `b`'s checks traverse the store — `check_no_cycles`
+        // follows edges through `load_cue` — and must see `a` as it will be,
+        // not as it was.
         self.write_cue(a)?;
-        self.write_cue(b)?;
+        if let Err(e) = self.write_cue(b) {
+            self.persist_cue(&a_before)?;
+            return Err(e);
+        }
         self.log(Mutation::Link { from, ty, to });
         Ok(())
     }

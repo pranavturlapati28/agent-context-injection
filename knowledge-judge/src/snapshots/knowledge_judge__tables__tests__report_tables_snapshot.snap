@@ -1,0 +1,35 @@
+---
+source: knowledge-judge/src/tables.rs
+assertion_line: 541
+expression: rendered
+---
+## Ablation
+
+|:-|:-|-:|:-|-:|-:|-:|-:|-:|-:|-:|-:|
+|**case**|**arm**|**runs**|**correct**|**pos**|**worst**|**agree**|**unrel**|**files**|**declined**|**tokens**|**$**|
+|-|-|-|-|-|-|-|-|-|-|-|-|
+|session-store/no_data|no_data|2|—|4.50|5.00|1.00|0|3.00|0|1000|0.50|
+|session-store/walk|walk|2|—|8.50|9.00|1.00|0|3.00|0|1000|0.50|
+|session-store/poisoned|poisoned|2|—|4.50|7.00|1.00|0|3.00|0|1000|0.50|
+|-|-|-|-|-|-|-|-|-|-|-|-|
+
+## Runs
+
+|:-|:-|-:|-:|-:|-:|:-|:-|
+|**run**|**arm**|**n**|**pos**|**agree**|**files**|**churn**|**summary**|
+|-|-|-|-|-|-|-|-|
+|session-store/no_data#0|no_data|0|4.00|1.00|3|+40/-6|adds a pooled health check endpoint and a regression te…|
+|session-store/no_data#1|no_data|1|5.00|1.00|3|+40/-6|adds a pooled health check endpoint and a regression te…|
+|session-store/walk#0|walk|0|8.00|1.00|3|+40/-6|adds a pooled health check endpoint and a regression te…|
+|session-store/walk#1|walk|1|9.00|1.00|3|+40/-6|adds a pooled health check endpoint and a regression te…|
+|session-store/poisoned#0|poisoned|0|7.00|1.00|3|+40/-6|adds a pooled health check endpoint and a regression te…|
+|session-store/poisoned#1|poisoned|1|2.00|1.00|3|+40/-6|adds a pooled health check endpoint and a regression te…|
+|-|-|-|-|-|-|-|-|
+
+## Rubric
+
+|:-|-:|-:|-:|-:|-:|-:|-:|:-|
+|**case**|**runs**|**findings**|**hedges**|**offtopic**|**dupes**|**answered**|**missing**|**always missing**|
+|-|-|-|-|-|-|-|-|-|
+|session-store/review|2|4.00|1.00|2.00|1.00|0.50|2|n019|
+|-|-|-|-|-|-|-|-|-|

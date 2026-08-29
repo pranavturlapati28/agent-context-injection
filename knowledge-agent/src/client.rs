@@ -259,6 +259,16 @@ impl LlmClient {
         }
     }
 
+    /// One completion, shaped so the answer comes back as bare JSON.
+    ///
+    /// Not general-purpose, despite the name: Anthropic gets its assistant
+    /// turn prefilled with `{` and OpenAI gets `response_format:
+    /// json_object`. Both are there to stop a model wrapping JSON in prose,
+    /// and both make this useless for anything that isn't JSON — the prefill
+    /// corrupts a prose answer, and OpenAI rejects the request outright
+    /// unless the prompt says the word "json".
+    ///
+    /// For prose, use [`Self::complete_text`].
     async fn complete_raw(&self, system: &str, user: &str) -> Result<String, AgentError> {
         match self.provider {
             Provider::Anthropic => self.complete_anthropic(system, user).await,
@@ -266,7 +276,41 @@ impl LlmClient {
         }
     }
 
+    /// One completion, returned exactly as the model wrote it.
+    ///
+    /// No prefill and no `response_format`, so what comes back is whatever
+    /// the model produced. The judge's poisoner needs this: it rewrites a
+    /// *markdown notebook* that has to return in the same form the walk
+    /// renders, and both of the JSON guarantees above would damage it —
+    /// Anthropic's prefill puts a `{` in front of the document, and OpenAI
+    /// refuses the request with "'messages' must contain the word 'json'".
+    ///
+    /// There is no retry on a malformed answer, because there is no schema
+    /// to have violated. Transport failures still retry as everywhere else.
+    pub async fn complete_text(&self, system: &str, user: &str) -> Result<String, AgentError> {
+        match self.provider {
+            Provider::Anthropic => self.complete_anthropic_text(system, user).await,
+            Provider::OpenAi => self.complete_openai_text(system, user).await,
+        }
+    }
+
+    async fn complete_anthropic_text(&self, system: &str, user: &str) -> Result<String, AgentError> {
+        self.anthropic(system, user, false).await
+    }
+
     async fn complete_anthropic(&self, system: &str, user: &str) -> Result<String, AgentError> {
+        self.anthropic(system, user, true).await
+    }
+
+    /// `json` decides whether the assistant turn is prefilled with `{`. That
+    /// prefill is what stops a model prefacing JSON with prose — and what
+    /// would put a stray brace in front of a markdown document.
+    async fn anthropic(
+        &self,
+        system: &str,
+        user: &str,
+        json: bool,
+    ) -> Result<String, AgentError> {
         #[derive(Serialize)]
         struct Msg<'a> {
             role: &'a str,
@@ -295,15 +339,19 @@ impl LlmClient {
             model: &self.model,
             max_tokens: 4096,
             system,
-            messages: vec![
-                Msg { role: "user", content: user },
-                // Prefilling the assistant turn is the standard way to keep
-                // Anthropic models from prefacing JSON with prose or a code
-                // fence (OpenAI gets the same guarantee via
-                // response_format below). The prefill isn't echoed back in
-                // the response, so it's re-prepended after.
-                Msg { role: "assistant", content: "{" },
-            ],
+            messages: if json {
+                vec![
+                    Msg { role: "user", content: user },
+                    // Prefilling the assistant turn is the standard way to
+                    // keep Anthropic models from prefacing JSON with prose
+                    // or a code fence (OpenAI gets the same guarantee via
+                    // response_format below). The prefill isn't echoed back
+                    // in the response, so it's re-prepended after.
+                    Msg { role: "assistant", content: "{" },
+                ]
+            } else {
+                vec![Msg { role: "user", content: user }]
+            },
         };
         let resp = self
             .send_with_retry("anthropic", || {
@@ -331,6 +379,10 @@ impl LlmClient {
         // fence, despite being mid-turn — shouldn't get a second `{` glued
         // on top; strip any fence first, then only prepend if what's left
         // doesn't already look like a complete object.
+        if !json {
+            // Prose: whatever the model wrote is the answer, fences and all.
+            return Ok(continuation);
+        }
         let stripped = strip_code_fence(&continuation).to_string();
         Ok(if stripped.trim_start().starts_with('{') {
             stripped
@@ -339,7 +391,18 @@ impl LlmClient {
         })
     }
 
+    async fn complete_openai_text(&self, system: &str, user: &str) -> Result<String, AgentError> {
+        self.openai(system, user, false).await
+    }
+
     async fn complete_openai(&self, system: &str, user: &str) -> Result<String, AgentError> {
+        self.openai(system, user, true).await
+    }
+
+    /// `json` decides whether `response_format: json_object` is sent. OpenAI
+    /// rejects that mode outright unless the prompt contains the word
+    /// "json", so it cannot be left on for a prose request.
+    async fn openai(&self, system: &str, user: &str, json: bool) -> Result<String, AgentError> {
         #[derive(Serialize)]
         struct Msg<'a> {
             role: &'a str,
@@ -354,7 +417,8 @@ impl LlmClient {
         struct Req<'a> {
             model: &'a str,
             messages: Vec<Msg<'a>>,
-            response_format: RespFormat<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            response_format: Option<RespFormat<'a>>,
         }
         #[derive(Deserialize)]
         struct ChoiceMsg {
@@ -378,7 +442,7 @@ impl LlmClient {
                 Msg { role: "system", content: system },
                 Msg { role: "user", content: user },
             ],
-            response_format: RespFormat { ty: "json_object" },
+            response_format: json.then_some(RespFormat { ty: "json_object" }),
         };
         let resp = self
             .send_with_retry("openai", || {
@@ -687,5 +751,37 @@ mod retry_loop_tests {
 
         let resp = client.send_with_retry("test", || client.http.post(&url)).await.unwrap();
         assert!(resp.status().is_success());
+    }
+}
+
+#[cfg(test)]
+mod prose_requests {
+    use super::*;
+
+    /// The bug this exists to prevent, in the shape it actually arrived in:
+    /// OpenAI rejects `response_format: json_object` with *"'messages' must
+    /// contain the word 'json'"* when the prompt is a markdown document —
+    /// so a prose request must not send that field at all.
+    #[test]
+    fn a_prose_request_sends_no_response_format() {
+        #[derive(Serialize)]
+        struct RespFormat<'a> {
+            #[serde(rename = "type")]
+            ty: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Req<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            response_format: Option<RespFormat<'a>>,
+        }
+
+        let prose = serde_json::to_string(&Req { response_format: None }).unwrap();
+        assert_eq!(prose, "{}", "no response_format field at all: {prose}");
+
+        let json = serde_json::to_string(&Req {
+            response_format: Some(RespFormat { ty: "json_object" }),
+        })
+        .unwrap();
+        assert!(json.contains("json_object"), "{json}");
     }
 }

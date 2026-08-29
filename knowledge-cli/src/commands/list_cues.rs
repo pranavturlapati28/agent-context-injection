@@ -13,6 +13,7 @@ pub fn list_cues(root: &PathBuf, args: &ListCuesArgs) -> io::Result<String> {
         include_superseded: args.include_superseded,
         kinds: if args.kinds.is_empty() { None } else { Some(args.kinds.clone()) },
         statuses: if args.statuses.is_empty() { None } else { Some(args.statuses.clone()) },
+        only: None,
     };
 
     Ok(render::cue_index(&cues, &opts))

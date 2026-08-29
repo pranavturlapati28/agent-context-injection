@@ -1,0 +1,43 @@
+[package]
+name = "knowledge-embed"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# One-way: embed knows what a Cue is, core knows nothing about vectors.
+# Reversing this would put candle and arrow underneath every crate in the
+# tree — knowledge-eval depends on core for two constants and would start
+# compiling an ML stack to get them.
+knowledge-core.workspace = true
+
+# arrow must match lancedb's pin exactly: RecordBatch/Schema cross the
+# boundary, and arrow's types are not compatible across major versions.
+lancedb = "0.37.1"
+lance-index = "10.0"
+arrow-array = "58.0"
+arrow-schema = "58.0"
+
+# Our own embedder rather than lancedb's `sentence-transformers` feature:
+# that builder hardcodes `format!("sentence-transformers/{model}")`, and
+# bge-micro-v2 lives under `TaylorAI/`. Since we share no tensors with
+# lancedb, our candle version is free to differ from its (optional,
+# disabled) 0.9.1 pin.
+candle-core = "0.11.0"
+candle-nn = "0.11.0"
+candle-transformers = "0.11.0"
+# Matched to candle-core's own pin, not floated to latest. Those are
+# incompatible 0.x ranges, so a newer pin here does not upgrade candle's —
+# it compiles tokenizers a second time and links both. Check what
+# `candle-core` depends on before moving this.
+tokenizers = "0.22"
+hf-hub = "1.0.0"
+
+chrono.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tempfile.workspace = true

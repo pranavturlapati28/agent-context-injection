@@ -25,7 +25,7 @@
 //! indent and wrap back to column zero. Sub-lists nest with **two** spaces —
 //! four spaces is parsed as an indented code block instead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -47,11 +47,21 @@ pub struct CueIndexOptions {
     pub kinds: Option<Vec<Kind>>,
     /// Same as `kinds`, filtered on status instead.
     pub statuses: Option<Vec<Status>>,
+    /// If Some, only cues with these ids are listed.
+    ///
+    /// Same contract as `kinds`, and for the same reason it matters here:
+    /// the caller passes the **whole store** and narrows through this,
+    /// rather than passing a pre-filtered slice. Edge targets resolve
+    /// against `cues`, so a shortlist handed in as the slice renders every
+    /// edge leaving it as `(?)` — which on a large store is nearly all of
+    /// them, since a 25-cue shortlist of 400 catches about 6% of its own
+    /// edge targets.
+    pub only: Option<HashSet<String>>,
 }
 
 impl Default for CueIndexOptions {
     fn default() -> Self {
-        CueIndexOptions { include_superseded: false, kinds: None, statuses: None }
+        CueIndexOptions { include_superseded: false, kinds: None, statuses: None, only: None }
     }
 }
 
@@ -145,7 +155,14 @@ fn truncate(s: &str, max_cols: usize) -> String {
 
 /// Collapses a string to one line so it can sit in a Markdown table cell or a
 /// single-line list item. Embedded newlines would otherwise break the row.
-fn one_line(s: &str) -> String {
+/// Collapses all whitespace, including newlines, to single spaces.
+///
+/// Not cosmetic. A termimad list item must be a single logical line (see
+/// this module's header): a literal newline inside one makes the
+/// continuation lose its indent and wrap back to column zero, taking the
+/// list structure with it. Anything interpolating free text — a claim, a
+/// proposition — into list markup has to go through this first.
+pub fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -177,6 +194,7 @@ pub fn cue_index(cues: &[Cue], opts: &CueIndexOptions) -> String {
         .filter(|c| opts.include_superseded || c.status != Status::Superseded)
         .filter(|c| opts.kinds.as_ref().is_none_or(|ks| ks.contains(&c.kind)))
         .filter(|c| opts.statuses.as_ref().is_none_or(|ss| ss.contains(&c.status)))
+        .filter(|c| opts.only.as_ref().is_none_or(|ids| ids.contains(&c.id)))
         .collect();
 
     visible.sort_by(|a, b| match (sort_key(a), sort_key(b)) {
@@ -941,6 +959,57 @@ mod tests {
     }
 
     #[test]
+    fn only_narrows_the_listing_without_blinding_its_edges() {
+        // The distinction `only` exists to make. Narrowing by pre-filtering
+        // the slice lists the same cue but resolves its edge against the
+        // shortlist, so the target reads `(?)` and the listing stops saying
+        // where the anchor leads. On a large store that is nearly every
+        // edge, since a shortlist catches few of its own targets.
+        let mut anchor = cue("n001", Status::Active);
+        anchor.edges.insert(EdgeType::Related, vec!["n002".to_string()]);
+        let other = cue("n002", Status::Active);
+        let store = vec![anchor.clone(), other];
+
+        let only: HashSet<String> = ["n001".to_string()].into_iter().collect();
+        let narrowed =
+            cue_index(&store, &CueIndexOptions { only: Some(only), ..Default::default() });
+
+        // Line-anchored: a top-level entry starts the line, whereas an edge
+        // line is indented — and `*related* `n002`` contains the naive
+        // substring, so a `contains` here passes while proving nothing.
+        let listed = |out: &str, id: &str| {
+            out.lines().any(|l| l.starts_with(&format!("* `{id}`")))
+        };
+        assert!(!listed(&narrowed, "n002"), "n002 is filtered out of the listing: {narrowed}");
+        assert!(listed(&narrowed, "n001"), "n001 is: {narrowed}");
+        assert!(
+            narrowed.contains("`n002` — claim for n002"),
+            "but its claim still resolves as an edge target: {narrowed}"
+        );
+
+        // What the pre-filtered slice gives instead, and why it was wrong.
+        let presliced = cue_index(&[anchor], &CueIndexOptions::default());
+        assert!(presliced.contains("`n002` (?)"), "{presliced}");
+    }
+
+    #[test]
+    fn only_keeps_the_superseded_marker_on_a_target_it_excluded() {
+        // Superseded cues are never retrieval candidates, so under a
+        // pre-filtered slice this degraded on every `supersedes` edge —
+        // the judge lost the signal that the listed cue is the current
+        // version of something.
+        let mut current = cue("n002", Status::Active);
+        current.edges.insert(EdgeType::Supersedes, vec!["n001".to_string()]);
+        let store = vec![current, cue("n001", Status::Superseded)];
+
+        let only: HashSet<String> = ["n002".to_string()].into_iter().collect();
+        let out = cue_index(&store, &CueIndexOptions { only: Some(only), ..Default::default() });
+
+        assert!(out.contains("`n001` (superseded)"), "{out}");
+        assert!(!out.contains("`n001` (?)"), "{out}");
+    }
+
+    #[test]
     fn empty_neighbors_is_explicit() {
         let out = neighbors("n038", Some(EdgeType::Supersedes), &[], Layout::default());
         assert!(out.contains("Neighbors of `n038` — *supersedes*"), "{out}");
@@ -1034,7 +1103,7 @@ mod tests {
                 store_cue_count: 3,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0, require_progress: false },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None },
         );
         nb.record(TraceEvent::Scored {
             round: 1,
@@ -1096,7 +1165,7 @@ mod tests {
                 store_cue_count: 17,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0, require_progress: false },
+            Budget { max_rounds: 3, beam_width: 2, max_opens: 6, max_descents: 2, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None },
         );
         // Two candidates offered, none scored — the reported failure. This
         // round used to render as nothing at all, so the one round worth
@@ -1122,7 +1191,7 @@ mod tests {
                 store_cue_count: 0,
                 store_index_hash: "h".to_string(),
             },
-            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0, min_rounds: 0, require_progress: false },
+            Budget { max_rounds: 1, beam_width: 1, max_opens: 1, max_descents: 0, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None },
         );
         assert!(!notebook(&nb, &HashMap::new()).contains("## Scoring"));
     }

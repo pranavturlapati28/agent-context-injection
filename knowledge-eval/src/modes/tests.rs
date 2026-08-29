@@ -493,3 +493,84 @@ async fn concurrency_zero_is_treated_as_one_rather_than_hanging() {
     // `buffer_unordered(0)` would poll nothing forever.
     assert_eq!(manifest.runs.len(), 2);
 }
+
+#[tokio::test]
+async fn run_cases_indexes_an_expanded_grid_rather_than_one_case_per_file_line() {
+    // The judge's shape: one task-file entry becomes several cases, each
+    // needing its own run numbering and its own row in the manifest.
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = write_tasks(dir.path(), r#"[{"id":"a","value":2}]"#);
+    let target = Fake::new();
+
+    let expanded: Vec<(serde_json::Value, Case)> = ["a/walk", "a/poisoned", "a/review"]
+        .iter()
+        .map(|id| {
+            let value = serde_json::json!({"id": id, "value": 2});
+            let case: Case = serde_json::from_value(value.clone()).unwrap();
+            (value, case)
+        })
+        .collect();
+
+    let (manifest, summary) = run::run_cases(
+        &target,
+        &Config { knob: 1 },
+        &opts(dir.path(), &tasks, "baseline", 2),
+        expanded,
+        &(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!((summary.succeeded, summary.failed), (6, 0), "3 expanded cases x 2 runs");
+    assert_eq!(manifest.cases.len(), 3, "one file line, three cases in the manifest");
+    // Each expanded case numbers independently, which is the whole point:
+    // a failure in one arm can't renumber another.
+    for id in ["a/walk", "a/poisoned", "a/review"] {
+        let idx: Vec<usize> = manifest.runs_for(id).iter().map(|r| r.run_idx).collect();
+        assert_eq!(idx, vec![0, 1], "{id}");
+    }
+}
+
+#[tokio::test]
+async fn run_cases_refuses_an_empty_grid_rather_than_recording_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = write_tasks(dir.path(), TWO_CASES);
+    let target = Fake::new();
+
+    let err = run::run_cases(
+        &target,
+        &Config { knob: 1 },
+        &opts(dir.path(), &tasks, "baseline", 1),
+        Vec::new(),
+        &(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no cases"), "{err}");
+}
+
+#[tokio::test]
+async fn two_manifest_rows_pointing_at_one_artifact_count_it_once() {
+    // Happens when a target assigns its own storage slot and a partial
+    // failure lets that numbering drift from the manifest's. Reading the
+    // artifact twice would double it in every mean it lands in.
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = write_tasks(dir.path(), TWO_CASES);
+    let target = Fake::new();
+    let rec = Recorder::default();
+
+    let (mut manifest, _) =
+        run::run(&target, &Config { knob: 1 }, &opts(dir.path(), &tasks, "baseline", 1), &())
+            .await
+            .unwrap();
+
+    // A second row for the same artifact, as the drift produces.
+    let duplicate = manifest.runs[0].clone();
+    manifest.runs.push(crate::manifest::Run { run_idx: 99, ..duplicate });
+
+    let reports = report::reports_from(&target, &manifest, &rec).unwrap();
+    let (_, stats) = reports.iter().find(|(id, _)| id == "a").unwrap();
+    assert_eq!(stats.len(), 1, "the artifact is one run however many rows name it");
+    assert!(rec.warned_about("two runs point at artifact"), "{:?}", rec.warnings());
+}

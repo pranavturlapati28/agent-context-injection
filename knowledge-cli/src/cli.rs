@@ -1,6 +1,10 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use chrono::{DateTime, Utc};
 use knowledge_core::context::{Confidence, Proposition, Source, SourceRole};
+use clap::CommandFactory as _;
+use clap::error::ErrorKind;
+use knowledge_core::Anchors;
+use knowledge_judge::JudgeType;
 use knowledge_core::cue::{Status, Kind, Validity};
 use knowledge_core::{EdgeType, Provider};
 use std::collections::HashMap;
@@ -17,6 +21,10 @@ pub struct Cli {
 pub enum Commands {
     Init(InitArgs),
     AddCue(AddCueArgs),
+    /// Bring the embedding index in line with the cues on disk.
+    Reindex,
+    /// Show what the walk's anchoring step would be given, without walking.
+    Search(SearchArgs),
     UpdateCue(UpdateCueArgs),
     Link(LinkArgs),
     DeleteEdge(DeleteEdgeArgs),
@@ -138,6 +146,31 @@ pub struct ListCuesArgs {
 }
 
 
+/// How many neighbours the write-time linker considers by default.
+pub const DEFAULT_LINK_K: usize = 5;
+
+/// The similarity floor the linker applies by default. Chosen to be
+/// permissive enough that a genuine relation is rarely cut before the
+/// classifier sees it, on the reasoning that the classifier is the part
+/// that is actually good at saying no — the floor is here to stop a store
+/// with nothing relevant in it from producing a full slate of candidates,
+/// not to do the precision work itself.
+pub const DEFAULT_LINK_MIN_SIMILARITY: f32 = 0.45;
+
+/// What `add-cue` does about edges nobody asked for.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkerMode {
+    /// Don't look. No embedding query, no LLM call, no proposals — what
+    /// bulk import wants, and the only mode that costs nothing.
+    Off,
+    /// Classify, then write an `EdgeProposal` per confirmed relation for
+    /// review. The default: a new cue's edges change what every later walk
+    /// can reach, which is not a thing to write unreviewed by default.
+    Propose,
+    /// Classify and `link()` the confirmed ones immediately.
+    Auto,
+}
+
 #[derive(Args, Debug)]
 pub struct AddCueArgs {
     /// Cue id. Auto-generated via the store's next_id if omitted.
@@ -180,6 +213,44 @@ pub struct AddCueArgs {
     /// `attach-context --interactive` on it.
     #[arg(long)]
     pub attach: bool,
+
+    /// Skip the inline embedding write, leaving the new cue out of the
+    /// index until the next `reindex` or walk catches it up.
+    ///
+    /// The index is derived, so this costs recall until then, never data.
+    /// It does *not* turn off `--linker`: the linker embeds the claim as a
+    /// query and searches, which works whether or not this cue's own row
+    /// was written.
+    #[arg(long)]
+    pub no_embed: bool,
+
+    /// What the write-time linker should do once the cue exists.
+    ///
+    /// Named `--linker` rather than anything with "link" in it alone
+    /// because `--no-link` above already means something unrelated (write
+    /// edges one-sided). This one is about edges nobody asked for.
+    #[arg(long, value_enum, default_value_t = LinkerMode::Propose)]
+    pub linker: LinkerMode,
+
+    /// How many retrieved neighbors the linker classifies against.
+    ///
+    /// Every candidate is rendered in full into a single prompt, so this
+    /// is the main cost knob. Small on purpose: past the first handful,
+    /// retrieval is returning cues because they were nearest rather than
+    /// because they relate.
+    #[arg(long, default_value_t = DEFAULT_LINK_K)]
+    pub link_k: usize,
+
+    /// Cosine similarity a candidate must reach to be offered to the
+    /// linker, 0.0-1.0.
+    ///
+    /// Defaulted rather than left open, unlike `--min-similarity` on a
+    /// walk. A vector search cannot return nothing: without a floor, a cue
+    /// on a subject the store has never covered still comes back with
+    /// `--link-k` neighbours, and the classifier is then asked to rule on
+    /// candidates whose only qualification is being least-far-away.
+    #[arg(long, default_value_t = DEFAULT_LINK_MIN_SIMILARITY)]
+    pub link_min_similarity: f32,
 
     // --- Individual edge type flags ---
     #[arg(long, num_args = 1..)]
@@ -435,6 +506,142 @@ pub struct WalkArgs {
     /// and extract works off paraphrases alone.
     #[arg(long)]
     pub dive: bool,
+
+    /// Where the walk's starting points come from.
+    ///
+    /// `agentic` shows the judge every cue in the store and lets it choose.
+    /// `ml` retrieves a shortlist first (one search per question, fused and
+    /// merged) and shows the judge only that.
+    ///
+    /// The rendering and the prompt are identical either way — only the
+    /// candidate set differs — so the two are directly comparable.
+    #[arg(long, value_enum, default_value_t = Anchors::Agentic)]
+    pub anchors: Anchors,
+
+    /// How many retrieved cues the anchoring step is shown (`--anchors ml`).
+    ///
+    /// Ignored under `--anchors agentic`, which shows the whole store.
+    ///
+    /// This is the walk's recall ceiling: a cue outside the top k is only
+    /// reachable if traversal passes through it from an anchor, and a cue
+    /// with no edges is not reachable that way at all. Lower means a
+    /// sharper shortlist and a harder floor.
+    /// Unset means the default; see `resolve_k`, which is also where
+    /// giving it under `--anchors agentic` is refused.
+    #[arg(long)]
+    pub k: Option<usize>,
+
+    /// Cosine similarity a retrieved cue must reach to be shown, 0.0-1.0
+    /// (`--anchors ml` only).
+    ///
+    /// Without one, retrieval always returns `--k` cues however unrelated —
+    /// a vector search has no notion of "nothing matches". A floor lets it
+    /// return fewer, or none, which is what makes a small --k safe: a short
+    /// list otherwise reads as a selective one whether or not it is.
+    ///
+    /// Applies to the vector surfaces only; BM25 already returns nothing
+    /// when no term matches.
+    #[arg(long)]
+    pub min_similarity: Option<f32>,
+}
+
+/// `knowledge search` — retrieval, observable on its own.
+#[derive(Args)]
+pub struct SearchArgs {
+    /// What to search for. Stands in for a walk's `--task`.
+    #[arg(long)]
+    pub query: String,
+
+    /// An extra query, standing in for one of the questions a walk's
+    /// planner would derive from its task. Repeatable.
+    ///
+    /// Worth using: a real walk searches once per question, so `--query`
+    /// alone is a thinner search than anchoring actually runs.
+    #[arg(long = "question")]
+    pub questions: Vec<String>,
+
+    /// `ml` retrieves a shortlist. `agentic` prints the whole store
+    /// listing — not a search, but exactly what the judge is handed in
+    /// that mode, which is what makes the two comparable.
+    #[arg(long, value_enum, default_value_t = Anchors::Ml)]
+    pub anchors: Anchors,
+
+    /// How many candidates to return. Defaults to what a walk would use.
+    #[arg(long)]
+    pub limit: Option<usize>,
+
+    /// Cosine similarity floor, 0.0-1.0 — see `walk --min-similarity`.
+    ///
+    /// The cheapest way to pick one: run the same query with and without
+    /// it and watch where the tail stops being about the question.
+    #[arg(long)]
+    pub min_similarity: Option<f32>,
+
+    #[arg(long)]
+    pub include_superseded: bool,
+}
+
+/// `--k` resolved against `--anchors`, refusing the combination that has no
+/// meaning.
+///
+/// Rejected rather than ignored. `--k` is written into
+/// `Budget::anchor_candidates`, which rides into the notebook and the eval
+/// manifest — so accepting `--anchors agentic --k 8` would record a cut that
+/// the run never applied, and a later `eval compare` would attribute a
+/// difference to a knob that was inert. A sweep is only readable if every
+/// recorded value was one the run actually used.
+///
+/// Exits through clap rather than returning an error so the message reads
+/// like every other argument error, with the same exit code.
+pub fn resolve_k(k: Option<usize>, anchors: Anchors) -> usize {
+    refuse_under_agentic(k.is_some(), "--k", anchors);
+    match k {
+        // A zero shortlist anchors nothing and the walk ends immediately on
+        // NoGain — indistinguishable, in the trace, from a store that held
+        // nothing relevant. Refused so that outcome always means the store.
+        Some(0) => Cli::command()
+            .error(ErrorKind::InvalidValue, "--k must be at least 1.")
+            .exit(),
+        Some(k) => k,
+        None => knowledge_core::notebook::default_anchor_candidates(),
+    }
+}
+
+/// `--min-similarity` validated the same way, and range-checked.
+///
+/// Cosine similarity of L2-normalized vectors is in [-1, 1], but a floor
+/// below 0 admits everything a floor of 0 would and reads as if it meant
+/// something, so the accepted range is [0, 1].
+pub fn resolve_min_similarity(sim: Option<f32>, anchors: Anchors) -> Option<f32> {
+    refuse_under_agentic(sim.is_some(), "--min-similarity", anchors);
+    if let Some(s) = sim
+        && !(0.0..=1.0).contains(&s)
+    {
+        Cli::command()
+            .error(ErrorKind::InvalidValue, "--min-similarity must be between 0.0 and 1.0.")
+            .exit();
+    }
+    sim
+}
+
+/// Shared guard: a retrieval knob given for a mode that does no retrieving.
+///
+/// Refused rather than ignored — both of these are written into `Budget`,
+/// which rides into the notebook and the eval manifest, so accepting one
+/// here would record a setting the run never applied and let a later
+/// `eval compare` credit a difference to a knob that was inert.
+fn refuse_under_agentic(given: bool, flag: &str, anchors: Anchors) {
+    if given && anchors == Anchors::Agentic {
+        Cli::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                format!(
+                    "{flag} applies only to --anchors ml. Agentic anchoring shows the \
+                     whole store, so there is nothing to narrow."
+                ),
+            )
+            .exit();
+    }
 }
 
 #[derive(Args)]
@@ -485,7 +692,7 @@ pub enum EvalMode {
     Run(EvalRunArgs),
     /// Run a grid of configurations under one label. Not implemented.
     Sweep(EvalStubArgs),
-    /// Score saved runs with an LLM judge. Not implemented.
+    /// Moved: the judge is a target, so use `eval run judge`.
     Judge(EvalStubArgs),
     /// Aggregate a saved label.
     Report(EvalReportArgs),
@@ -499,6 +706,9 @@ pub enum EvalMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum EvalTarget {
     Walk,
+    /// The context ablation and the rubric — see `knowledge-judge`. Runs a
+    /// walk per task first, so every walk flag below applies to it.
+    Judge,
 }
 
 #[derive(Args)]
@@ -544,6 +754,143 @@ pub struct EvalRunArgs {
     #[arg(long)]
     pub dive: bool,
 
+    /// Where each run's starting points come from — see `walk --anchors`.
+    ///
+    /// Recorded per run in the manifest, so two labels run with different
+    /// values are directly comparable with `eval compare`.
+    #[arg(long, value_enum, default_value_t = Anchors::Agentic)]
+    pub anchors: Anchors,
+
+    /// How many retrieved cues the anchoring step is shown (`--anchors ml`).
+    ///
+    /// Ignored under `--anchors agentic`, which shows the whole store.
+    ///
+    /// This is the walk's recall ceiling: a cue outside the top k is only
+    /// reachable if traversal passes through it from an anchor, and a cue
+    /// with no edges is not reachable that way at all. Lower means a
+    /// sharper shortlist and a harder floor.
+    /// Unset means the default; see `resolve_k`, which is also where
+    /// giving it under `--anchors agentic` is refused.
+    #[arg(long)]
+    pub k: Option<usize>,
+
+    /// Cosine similarity a retrieved cue must reach to be shown, 0.0-1.0
+    /// (`--anchors ml` only).
+    ///
+    /// Without one, retrieval always returns `--k` cues however unrelated —
+    /// a vector search has no notion of "nothing matches". A floor lets it
+    /// return fewer, or none, which is what makes a small --k safe: a short
+    /// list otherwise reads as a selective one whether or not it is.
+    ///
+    /// Applies to the vector surfaces only; BM25 already returns nothing
+    /// when no term matches.
+    #[arg(long)]
+    pub min_similarity: Option<f32>,
+
+    // ── judge only ──────────────────────────────────────────────────────
+    /// Which halves of the judge run: the coding ablation, the notebook
+    /// rubric, or both. Required for `--target judge`, and refused for
+    /// `walk`, which has no halves.
+    #[arg(long = "type", value_enum)]
+    pub judge_type: Option<JudgeType>,
+
+    /// The coding agent, by preset name — `claude`.
+    ///
+    /// Required whenever an ablation arm will run, and validated before the
+    /// first walk: discovering there is no agent *after* walking every task
+    /// and poisoning every notebook is real money spent on an error.
+    ///
+    /// For a harness with no preset, use `--coder-cmd`. `--list-coders`
+    /// prints what each preset expands to.
+    #[arg(long, conflicts_with = "coder_cmd")]
+    pub coder: Option<String>,
+
+    /// The coding agent as a command line, for anything without a preset.
+    ///
+    /// `{prompt}` marks where the prompt goes; `{context}` and `{task}` are
+    /// available separately. With none of them the prompt is written to the
+    /// agent's stdin instead.
+    ///
+    ///     --coder-cmd 'my-agent --repo . {prompt}'
+    #[arg(long)]
+    pub coder_cmd: Option<String>,
+
+    /// The reviewing agent, by preset name. Defaults to a single LLM call
+    /// rather than an agent — see `--reviewer-cmd`.
+    #[arg(long, conflicts_with = "reviewer_cmd")]
+    pub reviewer: Option<String>,
+
+    /// The reviewing agent as a command line.
+    ///
+    /// Given either this or `--reviewer`, each patch is judged by an agent
+    /// that can read the codebase, in a clone of its own. Without them,
+    /// review is one LLM call that sees the diff and a file listing.
+    #[arg(long)]
+    pub reviewer_cmd: Option<String>,
+
+    /// Model the coding and reviewing *agents* run on.
+    ///
+    /// Defaults to `sonnet`. Pinned rather than inherited from the harness's
+    /// own default, so two labels stay comparable and the model a run used
+    /// is recorded in the manifest instead of being whatever the account was
+    /// set to that day.
+    ///
+    /// Distinct from `--reviewer-model`, which is the store provider's model
+    /// for the rubric and the single-call reviewer.
+    #[arg(long)]
+    pub agent_model: Option<String>,
+
+    /// Print the known agent presets and what they expand to, then exit.
+    #[arg(long)]
+    pub list_coders: bool,
+
+    /// Seconds one coding agent gets before it is killed.
+    #[arg(long, default_value_t = 1200)]
+    pub coder_timeout: u64,
+
+    /// The repository the agents work in. Defaults to the store root — the
+    /// project the `.knowledge` store describes.
+    #[arg(long)]
+    pub repo: Option<PathBuf>,
+
+    /// The commit every run starts from. Defaults to the repo's `HEAD`,
+    /// resolved once so a mid-eval commit can't move it.
+    #[arg(long)]
+    pub base: Option<String>,
+
+    /// Where the agents' throwaway clones land. Defaults to the system temp
+    /// directory, which may be smaller than the eval needs.
+    #[arg(long)]
+    pub work_dir: Option<PathBuf>,
+
+    /// A path removed from every agent checkout before it runs. Repeatable.
+    ///
+    /// `.knowledge` and `.claude` are always removed — the store is the
+    /// ablation's own answer key, and `CLAUDE.md` is where the same
+    /// decisions tend to get written down a second time.
+    ///
+    /// This is for the rest: documentation that records what your cues
+    /// record. A repo whose `DECISIONS.md` explains the choice the store
+    /// explains gives every arm that context, `no_data` included, and the
+    /// grid then measures prompt length. Another harness's context
+    /// directory goes here too.
+    ///
+    ///     --exclude DECISIONS.md --exclude INCIDENTS.md --exclude .cursor
+    #[arg(long = "exclude")]
+    pub excludes: Vec<String>,
+
+    /// Don't read token usage out of what the agent printed.
+    #[arg(long)]
+    pub no_usage: bool,
+
+    /// The rubric to score notebooks against.
+    #[arg(long)]
+    pub rubric: Option<PathBuf>,
+
+    /// Overrides the model used for reviewing patches and scoring notebooks.
+    #[arg(long)]
+    pub reviewer_model: Option<String>,
+
     /// How many runs to have in flight at once. 1 (the default) is
     /// sequential.
     ///
@@ -574,10 +921,16 @@ pub struct EvalCompareArgs {
     #[arg(value_enum)]
     pub target: EvalTarget,
 
-    /// The label to read as the baseline.
+    /// The baseline side, as `label` or `label:arm`.
+    ///
+    /// A judge label holds four arms and a rubric pass under one name, so a
+    /// bare label compares all of it and a suffix picks one part out:
+    /// `baseline:walk` against `baseline:poisoned` asks whether stale
+    /// context hurt, `baseline:walk` against `v2:walk` asks whether a change
+    /// helped. Arms are `no_data`, `all_data`, `walk`, `poisoned`, `review`.
     pub a: String,
 
-    /// The label to read as the change.
+    /// The change side, in the same form as `a`.
     pub b: String,
 }
 

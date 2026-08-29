@@ -859,7 +859,7 @@ fn test_env() -> Env {
 }
 
 fn test_budget() -> Budget {
-    Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false }
+    Budget { max_rounds: 3, beam_width: 2, max_opens: 5, max_descents: 2, min_rounds: 0, require_progress: false, anchor_candidates: 25, anchor_min_similarity: None }
 }
 
 #[test]
@@ -909,8 +909,9 @@ fn test_proposal(id: &str, a: &str, b: &str) -> EdgeProposal {
         a: a.to_string(),
         b: b.to_string(),
         why: "both mention the same connection-pool config".to_string(),
-        walk_id: "walk-1".to_string(),
+        walk_id: Some("walk-1".to_string()),
         noticed_at: Utc::now(),
+        suggested: None,
     }
 }
 
@@ -968,4 +969,134 @@ fn delete_edge_proposal_removes_it() {
 
     assert!(knowledge.load_edge_proposal("walk-1-0").is_err());
     assert!(knowledge.list_edge_proposals().expect("list should succeed").is_empty());
+}
+/// A minimal open Decision valid from `start`, for the link tests below.
+fn dated_cue(knowledge: &mut Knowledge, claim: &str, start: chrono::DateTime<Utc>) -> String {
+    let id = knowledge.next_id().expect("next_id should succeed");
+    knowledge
+        .add_cue(Cue {
+            id: id.clone(),
+            claim: claim.to_string(),
+            kind: Kind::Decision,
+            status: Status::Open,
+            valid: Validity::Window { start, end: None },
+            context_path: Vec::new(),
+            edges: HashMap::new(),
+        })
+        .expect("add_cue should succeed");
+    id
+}
+
+#[test]
+fn link_rolls_back_the_forward_half_when_the_inverse_is_rejected() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let root = dir.path().to_path_buf();
+    let mut knowledge = Knowledge::init(&root, Actor::Cli).expect("init should succeed");
+
+    let now = Utc::now();
+    let old = dated_cue(&mut knowledge, "the original decision", now - Duration::days(30));
+    let first = dated_cue(&mut knowledge, "the first replacement", now - Duration::days(10));
+    let second = dated_cue(&mut knowledge, "a second claimant", now);
+
+    knowledge.link(&first, EdgeType::Supersedes, &old).expect("the first link should succeed");
+
+    // `old` now holds one `superseded_by`, and cardinality caps it at one.
+    // So `second` validates on its own — one `supersedes` — and `old` is the
+    // side that fails. That is the asymmetry worth testing: the half that
+    // gets written first is not the half that gets rejected.
+    let err = knowledge
+        .link(&second, EdgeType::Supersedes, &old)
+        .expect_err("a second superseder should be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let second_after = knowledge.load_cue(&second).expect("load_cue should succeed");
+    assert_eq!(
+        second_after.edges.get(&EdgeType::Supersedes),
+        None,
+        "the forward half must not survive a rejected inverse — that is the one-sided edge \
+         `link` exists to prevent"
+    );
+
+    let old_after = knowledge.load_cue(&old).expect("load_cue should succeed");
+    assert_eq!(
+        old_after.edges.get(&EdgeType::SupersededBy),
+        Some(&vec![first.clone()]),
+        "the edge that was already there is untouched"
+    );
+}
+
+#[test]
+fn a_rejected_link_is_not_logged() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let root = dir.path().to_path_buf();
+    let mut knowledge = Knowledge::init(&root, Actor::Cli).expect("init should succeed");
+
+    let now = Utc::now();
+    let old = dated_cue(&mut knowledge, "the original decision", now - Duration::days(30));
+    let first = dated_cue(&mut knowledge, "the first replacement", now - Duration::days(10));
+    let second = dated_cue(&mut knowledge, "a second claimant", now);
+    knowledge.link(&first, EdgeType::Supersedes, &old).expect("the first link should succeed");
+
+    let before = log_ops(&root);
+    knowledge.link(&second, EdgeType::Supersedes, &old).expect_err("should be refused");
+
+    assert_eq!(
+        log_ops(&root),
+        before,
+        "a link that left no edge behind must leave no log line either"
+    );
+}
+
+fn log_ops(root: &std::path::Path) -> Vec<String> {
+    let path = root.join(".knowledge").join("log.jsonl");
+    let Ok(contents) = std::fs::read_to_string(path) else { return Vec::new() };
+    contents
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn an_edge_proposal_written_before_suggestions_existed_still_loads() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let root = dir.path().to_path_buf();
+    let knowledge = Knowledge::init(&root, Actor::Cli).expect("init should succeed");
+
+    // Verbatim the shape walks wrote before `walk_id` became optional and
+    // `suggested` existed. Proposals are durable and sit on disk until
+    // somebody rules on them, so a store upgraded mid-review must not find
+    // its pending queue unreadable.
+    let legacy = r#"{
+      "id": "walk-1-0",
+      "a": "n001",
+      "b": "n002",
+      "why": "both mention the same connection-pool config",
+      "walk_id": "walk-1",
+      "noticed_at": "2026-03-14T00:00:00Z"
+    }"#;
+    std::fs::write(
+        root.join(".knowledge").join("edge_proposals").join("walk-1-0.json"),
+        legacy,
+    )
+    .expect("writing the legacy proposal should succeed");
+
+    let loaded = knowledge.load_edge_proposal("walk-1-0").expect("it should still load");
+    assert_eq!(loaded.walk_id, Some("walk-1".to_string()));
+    assert!(loaded.suggested.is_none());
+    assert_eq!(loaded.origin(), "walk walk-1");
+}
+
+#[test]
+fn a_linker_proposal_reports_its_origin_without_a_walk() {
+    let p = EdgeProposal {
+        id: "n007-0".to_string(),
+        a: "n007".to_string(),
+        b: "n002".to_string(),
+        why: "the new cue resolves the open question n002 records".to_string(),
+        walk_id: None,
+        noticed_at: Utc::now(),
+        suggested: Some(crate::Suggested { from: "n007".to_string(), ty: EdgeType::Resolves }),
+    };
+    assert_eq!(p.origin(), "write-time linker");
 }

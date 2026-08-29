@@ -8,12 +8,14 @@ use chrono::Utc;
 use knowledge_agent::LlmClient;
 use knowledge_core::notebook::{Budget, Env};
 use knowledge_core::render::{self, CueIndexOptions};
-use knowledge_core::{Actor, EdgeProposal, EdgeType, Knowledge, TraceEvent};
+use knowledge_core::{Actor, Anchors, EdgeProposal, EdgeType, Knowledge, Notebook, TraceEvent};
 use knowledge_walk::commands::walk::walk_with;
 use knowledge_walk::llm::{HttpJudge, PROMPT_VERSION};
 use knowledge_walk::observer::WalkObserver;
+use knowledge_walk::retriever::{Retriever, WholeStore};
 
 use crate::cli::WalkArgs;
+use crate::retrieve;
 use crate::commands::accept_edge_proposal::{classify, Classification};
 use crate::interactive::prompt;
 use crate::progress::WalkProgress;
@@ -29,6 +31,60 @@ const EDGE_TYPES: [EdgeType; 9] = [
     EdgeType::EvidenceFor,
     EdgeType::Related,
 ];
+
+/// Runs the walk, with the live progress display when there's a terminal
+/// for it to draw into.
+///
+/// Generic over the retriever purely so `--anchors` selects an
+/// implementation without duplicating this two-armed block once per mode.
+/// The arms still differ only in who's watching, which is the one thing
+/// this was ever about.
+async fn run<R: Retriever>(
+    root: &Path,
+    args: &WalkArgs,
+    judge: HttpJudge,
+    env: Env,
+    budget: Budget,
+    retriever: &R,
+) -> anyhow::Result<Notebook> {
+    // `None` when stderr is piped: there's nothing to animate into a file,
+    // and a run without a terminal should behave exactly as it did before
+    // the progress display existed — warnings straight to stderr, nothing
+    // else.
+    match WalkProgress::new() {
+        Some(progress) => {
+            // `Arc` so the retry notices from inside the LLM client can
+            // reach the same display the walk is drawing into. Without it a
+            // "rate limited, waiting 20s" would `eprintln!` straight over
+            // whichever pinned line was mid-redraw.
+            let progress = std::sync::Arc::new(progress);
+            let judge = {
+                let sink = std::sync::Arc::clone(&progress);
+                judge.with_notices(std::sync::Arc::new(move |m: &str| sink.warn(m)))
+            };
+            let result = walk_with(
+                root,
+                args.task.clone(),
+                budget,
+                &judge,
+                env,
+                args.dive,
+                retriever,
+                &*progress,
+            )
+            .await;
+            // Before unwrapping the error: a failed walk still has to take
+            // its pinned lines down, or the message prints under a spinner
+            // that never stops.
+            progress.finish();
+            result
+        }
+        None => {
+            walk_with(root, args.task.clone(), budget, &judge, env, args.dive, retriever, &())
+                .await
+        }
+    }
+}
 
 pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
     let knowledge = Knowledge::open(root, Actor::Walker)?;
@@ -47,6 +103,15 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
     let cues = knowledge.list_cues()?;
+    // Before anything is walked: a cue added or edited since the last walk
+    // is otherwise invisible to search. A settled store never loads the
+    // model, so this is close to free in the common case.
+    if let Some(result) = crate::commands::index::reconcile(root, &cues).await
+        && let Some(line) = crate::commands::index::describe(&result)
+    {
+        println!("{line}");
+    }
+
     let index_text = render::cue_index(&cues, &CueIndexOptions::default());
     let store_index_hash =
         Sha256::digest(index_text.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
@@ -65,33 +130,25 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
         beam_width: args.beam_width,
         max_opens: args.max_opens,
         max_descents: args.max_descents,
+        anchor_candidates: crate::cli::resolve_k(args.k, args.anchors),
+        anchor_min_similarity: crate::cli::resolve_min_similarity(
+            args.min_similarity,
+            args.anchors,
+        ),
     };
 
-    // `None` when stderr is piped: there's nothing to animate into a file,
-    // and a run without a terminal should behave exactly as it did before
-    // the progress display existed — warnings straight to stderr, nothing
-    // else. The two arms differ only in who's watching.
-    let nb = match WalkProgress::new() {
-        Some(progress) => {
-            // `Arc` so the retry notices from inside the LLM client can
-            // reach the same display the walk is drawing into. Without it a
-            // "rate limited, waiting 20s" would `eprintln!` straight over
-            // whichever pinned line was mid-redraw.
-            let progress = std::sync::Arc::new(progress);
-            let judge = {
-                let sink = std::sync::Arc::clone(&progress);
-                judge.with_notices(std::sync::Arc::new(move |m: &str| sink.warn(m)))
-            };
-            let result =
-                walk_with(root, args.task.clone(), budget, &judge, env, args.dive, &*progress)
-                    .await;
-            // Before unwrapping the error: a failed walk still has to take
-            // its pinned lines down, or the message prints under a spinner
-            // that never stops.
-            progress.finish();
-            result
+    let nb = match args.anchors {
+        Anchors::Agentic => run(root, args, judge, env, budget, &WholeStore).await,
+        Anchors::Ml => {
+            // Opened before the walk rather than inside it so a missing
+            // index or a failed model download is reported as itself,
+            // rather than surfacing several LLM calls in as a walk that
+            // mysteriously anchored on nothing.
+            let retriever = retrieve::SearchRetriever::open(root)
+                .await
+                .map_err(|e| io::Error::other(format!("--anchors ml: {e}")))?;
+            run(root, args, judge, env, budget, &retriever).await
         }
-        None => walk_with(root, args.task.clone(), budget, &judge, env, args.dive, &()).await,
     }
     .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -114,8 +171,13 @@ pub async fn walk_cmd(root: &Path, args: &WalkArgs) -> io::Result<()> {
             a: (*a).clone(),
             b: (*b).clone(),
             why: (*why).clone(),
-            walk_id: nb.walk_id.clone(),
+            walk_id: Some(nb.walk_id.clone()),
             noticed_at: Utc::now(),
+            // A walk's note says two cues *seem* related; it was never asked
+            // which way or of what type, so there is nothing to carry and
+            // review still has to classify. See `crate::linker` for the
+            // proposals that do arrive pre-classified.
+            suggested: None,
         };
         knowledge.save_edge_proposal(&proposal)?;
         proposals.push(proposal);

@@ -206,8 +206,9 @@ fn edge_proposal_lifecycle_is_logged() {
         a: "n001".to_string(),
         b: "n002".to_string(),
         why: "both mention the same connection-pool config".to_string(),
-        walk_id: "walk-1".to_string(),
+        walk_id: Some("walk-1".to_string()),
         noticed_at: Utc::now(),
+        suggested: None,
     };
     knowledge.save_edge_proposal(&proposal).expect("save_edge_proposal should succeed");
     knowledge.delete_edge_proposal("walk-1-0").expect("delete_edge_proposal should succeed");

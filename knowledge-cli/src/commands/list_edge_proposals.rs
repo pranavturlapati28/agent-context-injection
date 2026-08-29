@@ -23,12 +23,23 @@ pub fn list_edge_proposals(root: &Path) -> io::Result<String> {
         // One logical line per item: a continuation line inside a list item
         // loses its indent when termimad wraps it.
         out.push_str(&format!(
-            "* `{}` ~ `{}` — {}\n  * *id* `{}` · *walk* `{}`\n",
+            "* `{}` ~ `{}` — {}\n  * *id* `{}` · *from* {}{}\n",
             p.a,
             p.b,
             p.why.split_whitespace().collect::<Vec<_>>().join(" "),
             p.id,
-            p.walk_id,
+            p.origin(),
+            match &p.suggested {
+                // Worth showing, because it changes what accepting costs:
+                // a proposal carrying a verdict is accepted without another
+                // LLM call, and the reviewer is ruling on a stated edge
+                // rather than on "these two, somehow".
+                Some(s) => {
+                    let to = if s.from == p.a { &p.b } else { &p.a };
+                    format!(" · *suggests* `{}` —{}→ `{to}`", s.from, s.ty.label())
+                }
+                None => String::new(),
+            },
         ));
     }
     out.push_str("\n*review with* `knowledge accept-edge-proposal --id <id>`\n");

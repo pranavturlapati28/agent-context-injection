@@ -1,7 +1,12 @@
 {
+    // The workspace root. rust-analyzer discovers every member from here, so
+    // this no longer needs one entry per crate — which is what kept
+    // knowledge-embed, -walk, -agent and -eval invisible to it.
+    //
+    // `context/` and `knowledge-gui/src-tauri` are workspace-excluded; add
+    // their manifests here alongside this one if you need either analyzed
+    // before it's folded in.
     "rust-analyzer.linkedProjects": [
-        "context/Cargo.toml",
-        "knowledge-core/Cargo.toml",
-        "knowledge-cli/Cargo.toml"
+        "Cargo.toml"
     ]
 }

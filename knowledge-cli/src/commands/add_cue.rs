@@ -80,5 +80,41 @@ pub async fn add_cue(root: &PathBuf, args: &AddCueArgs) -> io::Result<()> {
         }
     }
 
+    // Both of these run last, after `--attach`, so they see the cue with
+    // whatever context it ended up with rather than the bare claim it was
+    // created from — the linker classifies against propositions, and the
+    // index stores a row per proposition as well as one for the claim.
+    //
+    // Both are best-effort by construction and neither can fail this
+    // command: the cue is already on disk and already reported. See
+    // `commands::index` for why the index is reconciled rather than
+    // guaranteed inline, and `crate::linker` for the same argument applied
+    // to edges.
+    // Every cue, not just the new one: a reconcile pass deletes any row it
+    // isn't shown, so handing it the one cue that just changed would empty
+    // the index down to that cue. See `commands::index::reconcile`.
+    if !args.no_embed {
+        match knowledge.list_cues() {
+            Ok(cues) => {
+                if let Some(result) = crate::commands::index::reconcile(root, &cues).await
+                    && let Some(line) = crate::commands::index::describe(&result)
+                {
+                    println!("{line}");
+                }
+            }
+            Err(e) => eprintln!(
+                "warning: couldn't read the store to update the embedding index ({e}) —                  `knowledge reindex` retries"
+            ),
+        }
+    }
+
+    if let Some(outcome) =
+        crate::linker::run(root, &mut knowledge, &id, args.linker, args.link_k, args.link_min_similarity)
+            .await
+        && let Some(line) = crate::linker::describe(&outcome)
+    {
+        println!("{line}");
+    }
+
     Ok(())
 }
